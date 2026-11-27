@@ -521,6 +521,7 @@ CPE가 STUN 서버에 바인딩을 보내 자기 UDP 주소를 알리면, ACS가
 | `dhonomos_usp_mqtt_broker_received_total`, `_sent_total` | Agent가 보낸·Controller가 보낸 Record(PUBLISH) 수 |
 | `dhonomos_usp_mqtt_broker_rejected_total{reason}` | 내장 MQTT 브로커가 거절·끊은 연결/패킷. `reason`: `credentials`(공용 계정 불일치), `certificate`·`endpoint_id`(인증서·EID 불일치), `auth_method`·`client_id`(지원 안 하는 확장 인증, 너무 긴 Client ID), `topic`(허용 안 된 토픽), `subscription`(와일드카드·공유 구독), `qos2`·`retain`·`topic_alias`·`protocol`·`malformed`(MQTT 위반), `keep_alive`(무응답), `protocol_version`(3.1.1/3.1 클라이언트), `connect`(CONNECT 제한 시간·잘못된 첫 패킷), `record`(첫 Record를 읽지 못함), `connections_total`·`connections_per_ip`(연결 상한, accept 직후 닫음), `limits`(패킷·필터·속성 크기 상한), `partial_packet`(패킷이 제때 다 오지 않음), `ack_timeout`(Receive Maximum 창이 PUBACK 없이 가득 참) |
 | `dhonomos_usp_mqtt_broker_tls_handshake_failures_total` | 내장 MQTT 브로커 TLS 핸드셰이크 실패 |
+| `dhonomos_connections_closed_before_tls_total{listener}` | TLS 리스너(`cwmp`·`files`·`usp_ws`·`usp_mqtt`·`usp_stomp`)에 TCP로만 연결했다가 한 바이트도 보내지 않고 닫은 연결. CPE의 ACS 도달성 점검이나 로드밸런서 상태 점검이 대부분이라 TLS 핸드셰이크 실패로 세지 않고 거절 로그도 남기지 않는다(`debug` 한 줄만) |
 | `dhonomos_usp_stomp_connections`, `dhonomos_usp_stomp_rejected_total` | 내장 STOMP 브로커의 열린 연결. 거절은 로그인 실패와 크기·헤더 수 상한을 넘은 프레임(로그인 전 8 KiB 포함) |
 | `dhonomos_usp_stomp_refused_connections_total{reason}` | STOMP 연결 상한으로 accept 직후 닫은 연결. `reason`: `connections_total`·`connections_per_ip` |
 | `dhonomos_usp_send_queue_full_total{mtp}` | Agent가 읽지(확인하지) 않아 송신 큐(64)가 가득 차 전송이 즉시 실패한 횟수. `mtp`: `stomp`·`mqtt`·`ws`. 늘면 해당 Agent가 멈춘 것(연결은 아래 시간 초과로 닫힘) |
@@ -564,6 +565,7 @@ refusals suppressed listener=xmpp remote=2001:db8::5 reason=auth_failed suppress
 | `usp` | Agent 등록 거절(`oui`·`not_registered`·`retired`·`store`) |
 
 - **같은 (listener, reason, 출발 IP)는 10분에 한 줄만** 남긴다. 그 사이의 반복은 세어 두었다가 다음 줄에 `suppressed=N`으로 붙인다. 다음 줄이 오지 않으면 몇 분 뒤 `refusals suppressed ... suppressed=N` 한 줄로 따로 남는다. 키는 프로세스 전체에서 공유하며 최대 4096개(가장 오래된 것부터 버린다). IPv4-mapped IPv6 주소는 IPv4로 합쳐 센다. **Prometheus 지표는 이전처럼 모든 거절을 센다.**
+- **TCP로 연결만 했다가 아무것도 보내지 않고 닫은 연결은 거절이 아니다.** CPE가 ACS에 닿는지 확인하는 점검(예: 몇 분마다 7547에 연결만 하고 닫음)이나 로드밸런서 상태 점검이 이렇게 한다. 이런 연결은 `tls_handshake` 거절 줄 대신 `debug` 줄(`connection closed before TLS`)과 `dhonomos_connections_closed_before_tls_total{listener}`로만 남는다. 한 바이트라도 보낸 뒤 끊거나 시간 안에 핸드셰이크를 마치지 않으면 이전처럼 `tls_handshake`·`tls_handshake_timeout`으로 남는다.
 - 보기: `grep -E 'refused|refusals suppressed' ~/.local/state/dhonomos-dev/dhonomos.log` (파일 로그에는 색 코드가 섞여 있다; 아래 리포트 스크립트는 지운다).
 - 성공한 것도 하나씩 남는다: `XMPP login accepted account=… remote=…`, `USP STOMP|MQTT|WebSocket connected agent=… remote=…`. 웹 UI·API 로그인 성공은 서버 로그가 아니라 감사 로그(`auth.login`)에 있고, 틀린 로그인은 `failed login username=… client=…`(warn)이다.
 

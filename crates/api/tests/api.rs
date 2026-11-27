@@ -6654,6 +6654,12 @@ async fn signed_download_over_https() {
         .with_root_certificates(roots)
         .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client_config));
+    // Reachability probe first (connect + close, no bytes) -> listener keeps serving.
+    drop(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap(),
+    );
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .unwrap();

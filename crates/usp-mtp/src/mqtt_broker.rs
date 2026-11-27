@@ -891,8 +891,17 @@ impl MqttBrokerMtp {
                 match tls {
                     None => mtp.session(stream, None, remote.ip(), sock, permit).await,
                     Some(tls) => {
+                        // One deadline for probe check + handshake -> total budget unchanged.
+                        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+                        if dhonomos_common::refusal::closed_before_tls(
+                            &stream, deadline, "usp_mqtt", remote,
+                        )
+                        .await
+                        {
+                            return;
+                        }
                         let stream =
-                            match tokio::time::timeout(CONNECT_TIMEOUT, tls.accept(stream)).await {
+                            match tokio::time::timeout_at(deadline, tls.accept(stream)).await {
                                 Ok(Ok(s)) => s,
                                 Ok(Err(e)) => {
                                     metrics::counter!(

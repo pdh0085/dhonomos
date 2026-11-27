@@ -34,6 +34,8 @@ DB queries are checked at compile time. Builds use the offline data in `.sqlx/`.
 migration change, start the dev stack and run:
 
 ```bash
+# once: PostgreSQL only (default features also build SQLite)
+cargo install sqlx-cli --no-default-features --features rustls,postgres --locked
 export DATABASE_URL=postgres://dhonomos:dhonomos@127.0.0.1:5432/dhonomos
 sqlx migrate run --source crates/store/migrations
 cargo sqlx prepare --workspace   # commit .sqlx/

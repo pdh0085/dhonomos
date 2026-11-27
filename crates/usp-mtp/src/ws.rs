@@ -197,12 +197,14 @@ impl WsMtp {
             crate::enable_tcp_keepalive(&stream);
             let (tls, router) = (tls.clone(), router.clone());
             tokio::spawn(async move {
-                let stream = match tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    tls.accept(stream),
-                )
-                .await
+                // One deadline for probe check + handshake -> total budget unchanged.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+                if dhonomos_common::refusal::closed_before_tls(&stream, deadline, "usp_ws", remote)
+                    .await
                 {
+                    return;
+                }
+                let stream = match tokio::time::timeout_at(deadline, tls.accept(stream)).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => {
                         metrics::counter!("dhonomos_usp_ws_tls_handshake_failures_total")

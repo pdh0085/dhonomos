@@ -1031,6 +1031,8 @@ dependencies = [
 name = "dhonomos-common"
 version = "0.0.0"
 dependencies = [
+ "metrics",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

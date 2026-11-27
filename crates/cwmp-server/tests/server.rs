@@ -1504,6 +1504,53 @@ async fn a_failed_tls_handshake_is_logged_with_the_source_address() {
 }
 
 #[tokio::test]
+async fn a_connect_and_close_is_not_a_refusal() {
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let logs = LogBuf::default();
+    let _capture = logs.capture();
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert = CertificateDer::from(ck.cert.der().to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+    let acceptor = dhonomos_cwmp_server::acceptor(vec![cert], key).unwrap();
+    let listener = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = AcsServer::new(open_config(), Mock::default());
+    tokio::spawn(server.serve_tls(listener, acceptor, std::future::pending()));
+
+    // Reachability probe: connect, FIN without a byte.
+    // Wait for the server's EOF -> its task is done before the scanner starts,
+    // so a probe refusal line could not slip in after the assertion.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.44:0".parse().unwrap()).unwrap();
+    let mut probe = socket.connect(addr).await.unwrap();
+    probe.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), probe.read_to_end(&mut rest))
+        .await
+        .expect("server closes the probe connection")
+        .unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
+    drop(probe);
+
+    // Plain HTTP to TLS port, like a scanner -> still refused.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.43:0".parse().unwrap()).unwrap();
+    let mut plain = socket.connect(addr).await.unwrap();
+    plain
+        .write_all(b"GET / HTTP/1.1\r\nHost: acs\r\n\r\n")
+        .await
+        .unwrap();
+    wait_until("the handshake failure is logged", || {
+        !logs.refusals().is_empty()
+    })
+    .await;
+    let lines = logs.refusals();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("remote=127.0.0.43:"), "{}", lines[0]);
+}
+
+#[tokio::test]
 async fn invalid_stun_is_logged_but_binding_requests_are_not() {
     let logs = LogBuf::default();
     let _capture = logs.capture();

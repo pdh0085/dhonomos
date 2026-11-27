@@ -35,6 +35,12 @@ exceptions = []
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# SQLite unused (sqlx features = postgres). libsqlite3-sys sits in Cargo.lock only (sqlx-sqlite,
+# never built) -> audit ignore RUSTSEC-2026-0459 (.cargo/audit.toml). Ban -> fails once it is
+# really built (sqlx `sqlite`/`any`, rusqlite, ...) -> ignore no longer hides a live advisory.
+deny = [
+    { crate = "libsqlite3-sys", reason = "SQLite unused; only Cargo.lock lists it (RUSTSEC-2026-0459 ignored for that reason)" },
+]
 
 [sources]
 unknown-registry = "deny"

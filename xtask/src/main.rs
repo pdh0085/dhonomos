@@ -30,8 +30,8 @@ enum Cmd {
         #[arg(long, default_value_t = 10_000)]
         devices: u32,
     },
-    /// Write a CycloneDX 1.5 SBOM of the `dhonomos` binary (OP-09): runtime Rust deps +
-    /// production npm packages of the UI bundle.
+    /// Write a CycloneDX 1.5 SBOM of the `dhonomos` binary (OP-09): Rust crates built for the
+    /// release target + production npm packages of the UI bundle.
     Sbom {
         /// Output file.
         #[arg(long, default_value = "dist/dhonomos.cdx.json")]
@@ -72,7 +72,94 @@ fn purl(name: &str, version: &str) -> String {
     format!("pkg:cargo/{name}@{version}")
 }
 
+/// Release target (Dockerfile: musl static) -> deps of other platforms stay out.
+const RELEASE_TARGET: &str = "x86_64-unknown-linux-musl";
+
+/// `(name, version)` of a crate.
+type Crate = (String, String);
+
+/// Crate list (root first, no repeats) + edges `parent -> children`.
+type Graph = (Vec<Crate>, BTreeMap<Crate, BTreeSet<Crate>>);
+
+/// Crates built into `dhonomos` for [`RELEASE_TARGET`].
+/// `cargo tree` -> active features + target cfg only. Not `cargo metadata` resolve: it also
+/// lists inactive optional deps (weak `dep?/feature`, e.g. sqlx -> sqlx-sqlite ->
+/// libsqlite3-sys) + every platform -> SBOM with crates never built.
+/// Normal edges only (no dev/build deps); proc-macros stay, as before.
+fn built_crates() -> anyhow::Result<Graph> {
+    let tree = Command::new("cargo")
+        .args([
+            "tree",
+            "--locked",
+            "-p",
+            "dhonomos",
+            "-e",
+            "normal",
+            "--target",
+            RELEASE_TARGET,
+            "--prefix",
+            "depth",
+            "-f",
+            "{p}",
+        ])
+        .output()
+        .context("running cargo tree")?;
+    if !tree.status.success() {
+        bail!(
+            "cargo tree failed: {}",
+            String::from_utf8_lossy(&tree.stderr)
+        );
+    }
+    parse_tree(&String::from_utf8(tree.stdout)?)
+}
+
+/// `--prefix depth -f {p}` lines: `<depth><name> v<version>[ (<path>|proc-macro)][ (*)]`.
+/// Parent = last line one level up. `(*)` = repeat, its subtree already printed.
+fn parse_tree(text: &str) -> anyhow::Result<Graph> {
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut edges: BTreeMap<Crate, BTreeSet<Crate>> = BTreeMap::new();
+    let mut stack: Vec<Crate> = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let depth: usize = line
+            .get(..line.len() - rest.len())
+            .and_then(|d| d.parse().ok())
+            .with_context(|| format!("no depth in cargo tree line: {line}"))?;
+        let mut words = rest.split_whitespace();
+        let (Some(name), Some(version)) =
+            (words.next(), words.next().and_then(|v| v.strip_prefix('v')))
+        else {
+            bail!("unexpected cargo tree line: {line}");
+        };
+        if depth > stack.len() {
+            bail!("depth jump in cargo tree line: {line}");
+        }
+        stack.truncate(depth);
+        let c = (name.to_owned(), version.to_owned());
+        if let Some(parent) = stack.last() {
+            edges.entry(parent.clone()).or_default().insert(c.clone());
+        }
+        stack.push(c.clone());
+        if seen.insert(c.clone()) {
+            order.push(c);
+        }
+    }
+    if order.is_empty() {
+        bail!("cargo tree printed no crates");
+    }
+    Ok((order, edges))
+}
+
 fn sbom(out: &PathBuf) -> anyhow::Result<()> {
+    let (crates, edges) = built_crates()?;
+    let Some((root, deps)) = crates.split_first() else {
+        bail!("no crates");
+    };
+    if root.0 != "dhonomos" {
+        bail!("cargo tree root is {}, not dhonomos", root.0);
+    }
+    // Licenses only (graph from cargo tree).
     let meta = Command::new("cargo")
         .args(["metadata", "--format-version", "1", "--locked"])
         .output()
@@ -84,63 +171,20 @@ fn sbom(out: &PathBuf) -> anyhow::Result<()> {
         );
     }
     let meta: Value = serde_json::from_slice(&meta.stdout)?;
-    let packages: HashMap<&str, &Value> = meta["packages"]
+    let licenses: HashMap<(&str, &str), &str> = meta["packages"]
         .as_array()
         .context("no packages")?
         .iter()
-        .filter_map(|p| Some((p["id"].as_str()?, p)))
+        .filter_map(|p| {
+            Some((
+                (p["name"].as_str()?, p["version"].as_str()?),
+                p["license"].as_str()?,
+            ))
+        })
         .collect();
-    let nodes: HashMap<&str, &Value> = meta["resolve"]["nodes"]
-        .as_array()
-        .context("no resolve graph")?
-        .iter()
-        .filter_map(|n| Some((n["id"].as_str()?, n)))
-        .collect();
-    let root = packages
-        .iter()
-        .find(|(_, p)| p["name"] == "dhonomos")
-        .map(|(id, _)| *id)
-        .context("no dhonomos package")?;
-
-    // Runtime deps only: skip dev + build edges.
-    let mut seen = BTreeSet::new();
-    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut todo = vec![root];
-    while let Some(id) = todo.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
-        for dep in nodes[id]["deps"].as_array().into_iter().flatten() {
-            let runtime = dep["dep_kinds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|k| k["kind"].is_null());
-            let Some(pkg) = dep["pkg"].as_str().filter(|_| runtime) else {
-                continue;
-            };
-            edges
-                .entry(id.to_owned())
-                .or_default()
-                .insert(pkg.to_owned());
-            todo.push(pkg);
-        }
-    }
     let checksums = lock_checksums()?;
-    let bom_ref = |id: &str| {
-        let p = packages[id];
-        purl(
-            p["name"].as_str().unwrap_or_default(),
-            p["version"].as_str().unwrap_or_default(),
-        )
-    };
     let mut components = Vec::new();
-    for id in seen.iter().filter(|id| **id != root) {
-        let p = packages[id];
-        let (name, version) = (
-            p["name"].as_str().unwrap_or_default(),
-            p["version"].as_str().unwrap_or_default(),
-        );
+    for (name, version) in deps {
         let mut c = json!({
             "type": "library",
             "bom-ref": purl(name, version),
@@ -148,10 +192,10 @@ fn sbom(out: &PathBuf) -> anyhow::Result<()> {
             "version": version,
             "purl": purl(name, version),
         });
-        if let Some(l) = p["license"].as_str() {
+        if let Some(l) = licenses.get(&(name.as_str(), version.as_str())) {
             c["licenses"] = json!([{ "expression": l }]);
         }
-        if let Some(sum) = checksums.get(&(name.to_owned(), version.to_owned())) {
+        if let Some(sum) = checksums.get(&(name.clone(), version.clone())) {
             c["hashes"] = json!([{ "alg": "SHA-256", "content": sum }]);
         }
         components.push(c);
@@ -196,10 +240,10 @@ fn sbom(out: &PathBuf) -> anyhow::Result<()> {
         }
     }
     let npm = npm_seen.len();
-    let version = packages[root]["version"].as_str().unwrap_or_default();
+    let version = root.1.as_str();
     let dependencies: Vec<Value> = edges
         .iter()
-        .map(|(from, to)| json!({ "ref": bom_ref(from), "dependsOn": to.iter().map(|t| bom_ref(t)).collect::<Vec<_>>() }))
+        .map(|((n, v), to)| json!({ "ref": purl(n, v), "dependsOn": to.iter().map(|(n, v)| purl(n, v)).collect::<Vec<_>>() }))
         .collect();
     let doc = json!({
         "bomFormat": "CycloneDX",
@@ -225,7 +269,60 @@ fn sbom(out: &PathBuf) -> anyhow::Result<()> {
     println!(
         "{}: {} Rust crates, {npm} npm packages",
         out.display(),
-        seen.len() - 1
+        deps.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn c(name: &str, version: &str) -> Crate {
+        (name.to_owned(), version.to_owned())
+    }
+
+    #[test]
+    fn parse_tree_follows_depth_and_repeats() {
+        let text = "0dhonomos v0.0.0 (/w/bins/dhonomos)\n\
+                    1anyhow v1.0.104\n\
+                    1async-trait v0.1.92 (proc-macro)\n\
+                    2proc-macro2 v1.0.107\n\
+                    3unicode-ident v1.0.26\n\
+                    2quote v1.0.47\n\
+                    3proc-macro2 v1.0.107 (*)\n\
+                    1quote v1.0.47 (*)\n";
+        let (order, edges) = parse_tree(text).unwrap();
+        assert_eq!(
+            order,
+            [
+                c("dhonomos", "0.0.0"),
+                c("anyhow", "1.0.104"),
+                c("async-trait", "0.1.92"),
+                c("proc-macro2", "1.0.107"),
+                c("unicode-ident", "1.0.26"),
+                c("quote", "1.0.47"),
+            ]
+        );
+        let root = &edges[&c("dhonomos", "0.0.0")];
+        assert!(root.contains(&c("anyhow", "1.0.104")));
+        assert!(root.contains(&c("quote", "1.0.47")));
+        assert_eq!(root.len(), 3);
+        assert_eq!(
+            edges[&c("quote", "1.0.47")],
+            BTreeSet::from([c("proc-macro2", "1.0.107")])
+        );
+        assert_eq!(
+            edges[&c("proc-macro2", "1.0.107")],
+            BTreeSet::from([c("unicode-ident", "1.0.26")])
+        );
+    }
+
+    #[test]
+    fn parse_tree_rejects_bad_lines() {
+        assert!(parse_tree("").is_err());
+        assert!(parse_tree("dhonomos v0.0.0\n").is_err());
+        assert!(parse_tree("0dhonomos v0.0.0\n2skip v1.0.0\n").is_err());
+    }
 }

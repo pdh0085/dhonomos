@@ -44,7 +44,13 @@ impl TlsListener {
                 };
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
                 tokio::spawn(async move {
-                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
+                    let deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+                    if dhonomos_common::refusal::closed_before_tls(&tcp, deadline, "files", remote)
+                        .await
+                    {
+                        return;
+                    }
+                    match tokio::time::timeout_at(deadline, acceptor.accept(tcp)).await {
                         Ok(Ok(stream)) => {
                             let _ = tx.send((stream, remote)).await;
                         }

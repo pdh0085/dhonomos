@@ -9,6 +9,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+metrics.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

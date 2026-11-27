@@ -97,6 +97,36 @@ pub fn clip(text: &str) -> String {
     text.chars().take(CLIP_CHARS).collect()
 }
 
+/// Peer closed before its first byte? Call before the TLS handshake.
+///
+/// Plain connect + close -> reachability probe (CPE config guard, load balancer health check),
+/// not a failed TLS client -> `debug` line + `dhonomos_connections_closed_before_tls_total`,
+/// no refusal line.
+/// Peek only -> first byte stays for the TLS acceptor.
+/// Data, reset or `deadline` first -> `false` -> handshake (same `deadline`) reports it as before.
+pub async fn closed_before_tls(
+    stream: &tokio::net::TcpStream,
+    deadline: tokio::time::Instant,
+    listener: &'static str,
+    remote: impl Into<Remote>,
+) -> bool {
+    let mut first = [0u8; 1];
+    let closed = matches!(
+        tokio::time::timeout_at(deadline, stream.peek(&mut first)).await,
+        Ok(Ok(0))
+    );
+    if closed {
+        metrics::counter!("dhonomos_connections_closed_before_tls_total", "listener" => listener)
+            .increment(1);
+        tracing::debug!(
+            listener = %listener,
+            remote = %remote.into(),
+            "connection closed before TLS"
+        );
+    }
+    closed
+}
+
 type Key = (&'static str, &'static str, IpAddr);
 
 #[derive(Debug)]
@@ -341,6 +371,45 @@ mod tests {
 
     fn limiter() -> (RefusalLimiter, Instant) {
         (RefusalLimiter::new(10 * MINUTE, 4), Instant::now())
+    }
+
+    /// Loopback pair: (server side, client side).
+    async fn pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(l.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = l.accept().await.unwrap();
+        (server, client)
+    }
+
+    fn soon(ms: u64) -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_millis(ms)
+    }
+
+    #[tokio::test]
+    async fn closed_before_tls_sees_a_connect_and_close() {
+        let (server, client) = pair().await;
+        drop(client);
+        assert!(closed_before_tls(&server, soon(2000), "cwmp", Remote::Unknown).await);
+    }
+
+    #[tokio::test]
+    async fn closed_before_tls_leaves_the_first_byte() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut server, mut client) = pair().await;
+        client.write_all(&[0x16]).await.unwrap();
+        drop(client);
+        assert!(!closed_before_tls(&server, soon(2000), "cwmp", Remote::Unknown).await);
+        let mut first = [0u8; 1];
+        server.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, [0x16]);
+    }
+
+    #[tokio::test]
+    async fn closed_before_tls_gives_up_at_the_deadline() {
+        let (server, _client) = pair().await;
+        assert!(!closed_before_tls(&server, soon(50), "cwmp", Remote::Unknown).await);
     }
 
     #[test]

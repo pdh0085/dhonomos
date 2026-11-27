@@ -403,9 +403,14 @@ impl<B: Backend> AcsServer<B> {
         let result = match tls {
             None => builder.serve_connection(TokioIo::new(stream), svc).await,
             Some(acceptor) => {
-                let handshake =
-                    tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream))
-                        .await;
+                // One deadline for probe check + handshake -> total budget unchanged.
+                let deadline = tokio::time::Instant::now() + config.tls_handshake_timeout;
+                if dhonomos_common::refusal::closed_before_tls(&stream, deadline, "cwmp", remote)
+                    .await
+                {
+                    return;
+                }
+                let handshake = tokio::time::timeout_at(deadline, acceptor.accept(stream)).await;
                 match handshake {
                     Ok(Ok(s)) => builder.serve_connection(TokioIo::new(s), svc).await,
                     Ok(Err(e)) => {
