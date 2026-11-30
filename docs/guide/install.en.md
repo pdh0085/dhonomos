@@ -47,6 +47,8 @@ openssl rand -base64 32   # a new value for each secret
 The secrets in the example file are empty on purpose. Fill in:
 
 - `POSTGRES_PASSWORD`
+- `MQTT_ADMIN_PASSWORD` and `MQTT_CONTROLLER_PASSWORD`, two different values (the compose
+  file needs them even without USP; section 6)
 - `DHONOMOS_ADMIN_PASSWORD` (10 characters or more)
 - `DHONOMOS_FILES_SECRET` (**32 bytes or more**; changing it invalidates existing links and
   STUN passwords)
@@ -69,9 +71,13 @@ are picked up without a restart (operations guide, section 4c-1).
 ## 4. Start
 
 ```bash
-docker compose -f deploy/docker-compose.yml up -d
-docker compose -f deploy/docker-compose.yml logs -f dhonomos   # ready when "API listening" appears
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml up -d
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml logs -f dhonomos   # ready when "API listening" appears
 ```
+
+Every `docker compose` command needs `--env-file deploy/dhonomos.env`: the compose file takes
+the database and broker passwords from it (`env_file` alone only passes values into the
+container). Without it, compose stops with `required variable POSTGRES_PASSWORD is missing a value`.
 
 Log in with `admin` / `DHONOMOS_ADMIN_PASSWORD` (on the server itself:
 `http://127.0.0.1:8080`). Create operator accounts and API keys for automation under
@@ -125,7 +131,7 @@ a non-loopback address the log warns `the ACS takes CPEs without authentication`
 ## 6. USP (optional)
 
 ```bash
-docker compose -f deploy/docker-compose.yml --profile usp up -d
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml --profile usp up -d
 ```
 
 Uncomment the USP lines in `deploy/dhonomos.env` and Dhonomos manages Agent accounts through

@@ -106,9 +106,13 @@ Dockerfile (Alpine, musl).
 
 ```bash
 cp deploy/dhonomos.env.example deploy/dhonomos.env   # fill in the secrets (openssl rand -base64 32),
+                                                     # MQTT_* too (compose needs them even without USP),
                                                      # DHONOMOS_CPE_USERNAME/PASSWORD and the ACS TLS cert
-docker compose -f deploy/docker-compose.yml up -d
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml up -d
 ```
+
+Give `--env-file deploy/dhonomos.env` to every `docker compose` command: the compose file takes
+the database and broker passwords from it.
 
 - Web UI: `http://127.0.0.1:8080`, user `admin`, password from the env file.
   The admin account must set up two-factor auth at the first login.

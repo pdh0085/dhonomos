@@ -39,6 +39,8 @@
 ## 3. 백업과 복구
 백업 대상은 셋: **PostgreSQL**, **파일 저장소**(`--files-dir`), **비밀값**(위 표, 환경 파일).
 
+이 가이드의 `docker compose`는 저장소 루트에서 `docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml`을 줄여 쓴 것이다(compose 파일이 DB·브로커 비밀번호를 env 파일에서 가져온다, [설치 가이드](install.md) 4절).
+
 ```bash
 # 온라인 백업 (dhonomos를 멈출 필요 없음)
 docker compose exec -T postgres pg_dump -U dhonomos -Fc dhonomos > dhonomos-$(date +%F).dump

@@ -1,7 +1,7 @@
 # Dhonomos + PostgreSQL (+ optional MQTT broker with auth, for USP).
 #
 #   cp deploy/dhonomos.env.example deploy/dhonomos.env   # then edit the secrets
-#   docker compose -f deploy/docker-compose.yml up -d
+#   docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml up -d
 #   # with USP over MQTT:  --profile usp
 #
 # UI/API: http://127.0.0.1:8080 on host (login admin / DHONOMOS_ADMIN_PASSWORD).

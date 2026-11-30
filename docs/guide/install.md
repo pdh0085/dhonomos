@@ -24,13 +24,15 @@ docker load < downloads/dhonomos-0.1.0-image.tar.gz
 cp deploy/dhonomos.env.example deploy/dhonomos.env
 openssl rand -base64 32   # 비밀값마다 새로 만들어 넣는다
 ```
-예시 파일의 비밀값은 일부러 비어 있다. 채울 값: `POSTGRES_PASSWORD`, `DHONOMOS_ADMIN_PASSWORD`(10자 이상), `DHONOMOS_FILES_SECRET`(**32바이트 이상**이어야 하고, 바꾸면 기존 링크·STUN 비밀번호가 무효), `DHONOMOS_SECRETS_KEY`(장비 자격증명 암호화), `DHONOMOS_FILES_PUBLIC_URL`(CPE가 파일 서버에 닿는 주소), `DHONOMOS_CPE_USERNAME/PASSWORD`(CPE 공용 자격증명, 5절), `DHONOMOS_ACS_TLS_CERT/KEY`(격리된 실험망이면 대신 `DHONOMOS_ACS_PLAINTEXT=true`, 5절). `DHONOMOS_FILES_SECRET`과 `DHONOMOS_ADMIN_PASSWORD`는 `change-me`·`changeme`·`secret`·`password`나 `change-me`를 포함한 값이면 기동을 거부한다. `--files-secret`이 32바이트보다 짧아도 거부한다: 이 키 하나가 다운로드·업로드·BulkData 링크의 서명과 STUN 비밀번호 유도에 쓰여서, 서명된 링크 하나로 짧은 키를 오프라인에서 추측할 수 있기 때문이다. 파일 서버를 HTTPS로 열려면 `DHONOMOS_FILES_TLS_CERT/KEY`(PEM 파일)를 주고 `DHONOMOS_FILES_PUBLIC_URL`을 `https://`로 쓴다. 인증서 파일을 갱신하면 재기동 없이 반영된다([운영 가이드](operations.md) 4c-1).
+예시 파일의 비밀값은 일부러 비어 있다. 채울 값: `POSTGRES_PASSWORD`, `MQTT_ADMIN_PASSWORD`와 `MQTT_CONTROLLER_PASSWORD`(서로 다른 값, USP를 안 써도 compose 파일이 요구한다, 6절), `DHONOMOS_ADMIN_PASSWORD`(10자 이상), `DHONOMOS_FILES_SECRET`(**32바이트 이상**이어야 하고, 바꾸면 기존 링크·STUN 비밀번호가 무효), `DHONOMOS_SECRETS_KEY`(장비 자격증명 암호화), `DHONOMOS_FILES_PUBLIC_URL`(CPE가 파일 서버에 닿는 주소), `DHONOMOS_CPE_USERNAME/PASSWORD`(CPE 공용 자격증명, 5절), `DHONOMOS_ACS_TLS_CERT/KEY`(격리된 실험망이면 대신 `DHONOMOS_ACS_PLAINTEXT=true`, 5절). `DHONOMOS_FILES_SECRET`과 `DHONOMOS_ADMIN_PASSWORD`는 `change-me`·`changeme`·`secret`·`password`나 `change-me`를 포함한 값이면 기동을 거부한다. `--files-secret`이 32바이트보다 짧아도 거부한다: 이 키 하나가 다운로드·업로드·BulkData 링크의 서명과 STUN 비밀번호 유도에 쓰여서, 서명된 링크 하나로 짧은 키를 오프라인에서 추측할 수 있기 때문이다. 파일 서버를 HTTPS로 열려면 `DHONOMOS_FILES_TLS_CERT/KEY`(PEM 파일)를 주고 `DHONOMOS_FILES_PUBLIC_URL`을 `https://`로 쓴다. 인증서 파일을 갱신하면 재기동 없이 반영된다([운영 가이드](operations.md) 4c-1).
 
 ## 4. 기동
 ```bash
-docker compose -f deploy/docker-compose.yml up -d
-docker compose -f deploy/docker-compose.yml logs -f dhonomos   # "API listening"이 보이면 준비 완료
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml up -d
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml logs -f dhonomos   # "API listening"이 보이면 준비 완료
 ```
+모든 `docker compose` 명령에 `--env-file deploy/dhonomos.env`를 준다. compose 파일이 DB·브로커 비밀번호를 이 파일에서 가져오기 때문이다(`env_file`만으로는 컨테이너 안에만 전달된다). 빠뜨리면 compose가 `required variable POSTGRES_PASSWORD is missing a value`로 멈춘다.
+
 브라우저에서 `admin` / `DHONOMOS_ADMIN_PASSWORD`로 로그인한다(서버에서 직접 보려면 `http://127.0.0.1:8080`). Users & keys에서 운영자 계정과 자동화용 API 키를 만든다.
 
 **admin은 2단계 인증이 필수**(기본)라서 첫 로그인 뒤 Account 화면이 열린다. 인증 앱으로 QR을 읽고 코드를 확인한 다음, 나오는 복구 코드 10개를 안전한 곳에 보관한다(자세한 내용과 휴대폰 분실 절차는 [운영 가이드 3c](operations.md#3c-2단계-인증totp)). 이를 위해 `DHONOMOS_SECRETS_KEY`가 필요하다(`deploy/dhonomos.env.example`에 이미 있다). 격리된 실험망에서 끄려면 `DHONOMOS_REQUIRE_ADMIN_TOTP=false`.
@@ -49,7 +51,7 @@ ACS는 TLS가 있어야 뜬다: `DHONOMOS_ACS_TLS_CERT/KEY`(PEM 파일)를 주�
 
 ## 6. USP (선택)
 ```bash
-docker compose -f deploy/docker-compose.yml --profile usp up -d
+docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml --profile usp up -d
 ```
 `deploy/dhonomos.env`의 USP 줄 주석을 풀면 Dhonomos가 Mosquitto dynamic-security로 에이전트 계정을 관리한다. 브로커 계정은 둘로 나뉜다: 에이전트 계정을 만들고 ACL을 바꾸는 **관리자**(`dhonomos-admin`, `MQTT_ADMIN_PASSWORD`; Dhonomos는 이것을 dynsec 연결에만 쓴다)와, USP를 구독·발행하기만 하는 **Controller**(`dhonomos-controller`, `MQTT_CONTROLLER_PASSWORD`)다. 둘의 비밀번호는 달라야 하고, 브로커는 첫 기동에 둘을 만든다. 예전 compose로 만든 볼륨(관리자 `dhonomos` 하나가 둘을 겸한다)은 그대로 쓰이며, 나누려면 `mosquitto_ctrl`로 Controller 계정을 따로 만들어 `DHONOMOS_USP_MQTT_USERNAME`/`PASSWORD`를 그것으로 바꾼다. 에이전트마다 API `POST /api/v1/devices`(`endpoint_id`)로 사전 등록 → `POST /api/v1/devices/{id}/mqtt-credentials`로 계정을 받아 에이전트에 넣는다. 응답의 `controller_topic`(`<Controller 토픽>/<EndpointID>`)을 에이전트의 Controller 토픽(`Device.LocalAgent.Controller.{i}.MTP.{i}.MQTT.Topic`)으로 설정한다. 브로커는 에이전트가 자기 토픽에만 쓰게 하므로, Dhonomos는 메시지가 어느 에이전트에서 왔는지 확신할 수 있다(다른 에이전트를 사칭할 수 없다). 공용 토픽으로 보내는 에이전트는 계정이 있어도 메시지가 거부된다.
 
