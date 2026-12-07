@@ -59,6 +59,22 @@ docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml --pro
 
 Dhonomos는 Agent가 접속할 때마다 Boot!·OperationComplete·BulkData Push! 구독을 Agent에 넣는다. Agent에 아무것도 쓰지 않게 하려면 `DHONOMOS_USP_AUTO_SUBSCRIBE=false`로 끈다. 그러면 이 알림에 기대는 기능(부팅 시각, `1 BOOT` 프리셋, 비동기 명령 완료)이 동작하지 않으므로 [운영 가이드 4f](operations.md#4f-usp-controller-구독과-데이터-모델-캐시)를 먼저 읽는다.
 
+### Mosquitto 대신 EMQX (HTTP 인증)
+
+EMQX 브로커를 쓰면 Dhonomos가 계정을 밀어 넣는 대신 EMQX가 접속·publish·subscribe마다 Dhonomos에 묻는다. `DHONOMOS_USP_EMQX_AUTH_SECRET`(32자 이상, `--usp-dynsec`과 함께 쓰지 않음)을 준다. 에이전트 계정 발급은 그대로 `POST /api/v1/devices/{id}/mqtt-credentials`이고 Dhonomos는 저장만 한다.
+
+EMQX 설정:
+- 인증, HTTP 백엔드: `POST https://<dhonomos>/api/v1/mqtt/emqx/authn`, 본문 `{"username": "${username}", "password": "${password}", "clientid": "${clientid}"}`, 헤더 `X-Dhonomos-Broker-Secret: <비밀>`.
+- 권한, HTTP 소스: `POST https://<dhonomos>/api/v1/mqtt/emqx/authz`, 본문 `{"username": "${username}", "clientid": "${clientid}", "topic": "${topic}", "action": "${action}"}`, 같은 헤더. `authorization.no_match = deny`로 둔다.
+- 권한 소스 순서: EMQX 기본 file 소스(`etc/acl.conf`)는 마지막 줄이 `{allow, all}.`이다. HTTP 소스를 그 뒤에 붙이면 Dhonomos 규칙이 한 번도 쓰이지 않는다 → file 소스를 지우거나 HTTP 소스를 맨 앞에 둔다.
+- Controller 계정(`DHONOMOS_USP_MQTT_USERNAME`/`PASSWORD`)도 Dhonomos가 답한다. `DHONOMOS_USP_MQTT_HOST`가 있으면 둘 다 주고 비밀번호는 비우면 안 된다(아니면 기동 거부).
+- 판단할 수 없는 요청(본문이 JSON이 아님, 8 KiB 초과, DB·복호화 오류)은 `deny`로 답한다. EMQX가 `ignore`로 바꾸는 4xx/5xx로는 답하지 않는다.
+- 모르는 사용자명에는 `ignore`로 답하므로 EMQX의 다른 인증기가 그 사용자를 처리할 수 있다.
+
+시험한 판: EMQX 5.8.9 오픈소스판(Apache-2.0, 자동 시험 `crates/api/tests/emqx.rs`). 5.9.0부터 EMQX는 BSL 1.1이다(단일 노드는 무료, 클러스터는 상용 라이선스). MQTT 3.1.1 클라이언트의 거부된 publish는 EMQX가 조용히 버린다(`authorization.deny_action` 기본 `ignore`; 끊으려면 `disconnect`).
+
+한계: EMQX는 접속 때만 인증한다. 격리한 장비는 다시 접속할 때까지 연결이 남고, EMQX 권한 캐시(기본 1분)가 지나면 publish·subscribe가 막힌다. API는 EMQX에서만 닿게(내부망) 둔다.
+
 ### WebSocket MTP (Agent가 Dhonomos에 접속)
 Agent가 `wss://<서버>:7549/usp?eid=<EndpointID>`(서브프로토콜 `v1.usp`)로 접속한다. 운영은 TLS와 **Agent 클라이언트 인증서 필수**로 켠다.
 ```bash
@@ -81,6 +97,12 @@ DHONOMOS_USP_WS_CLIENT_CERT=required              # 운영 권장: none | option
 - `eid`는 MQTT 브로커·STOMP와 같은 규칙으로 검사한다: 비어 있지 않고 256바이트 이하, 공백·제어 문자와 `+` `#` `/`가 없어야 하며, 어긋나면 400.
 - Controller가 Agent의 WebSocket 서버에 접속하는 방향(`DHONOMOS_USP_WS_CLIENTS`, 위)은 이 설정과 무관하다.
 
+### 첫 사용 때 Dhonomos를 믿는 Agent (TOFU)
+
+Controller CA가 없는 Agent는 첫 접속 때 Dhonomos를 받아들이되 Untrusted 역할만 줄 수 있다. 장비 화면에 **Untrusted**(속성 `usp_trust`)가 보이고 대부분의 요청이 7006 "permission denied"로 실패한다. 운영자가 Certificates 탭의 **Request role**에서 장비의 challenge를 고르고, 안내(instruction)를 읽고, 값(예: 장비에 인쇄된 암호)을 넣어 역할을 올린다. 성공하면 Dhonomos가 자기 인증서도 Agent에 넣는다(AddMyCertificate). 자동으로 올리지는 않는다.
+
+USP TLS 리스너(wss, STOMP, 내장 MQTT)는 인증서 하나를 같이 쓴다. CA가 발급한 것은 90일마다 새 키로 갱신되므로, TOFU Agent에는 오래 가는 인증서 파일(`DHONOMOS_USP_WS_TLS_CERT`/`KEY`)을 쓰거나 갱신 뒤 `add_my_certificate`를 실행한다.
+
 ### 내장 MQTT 브로커
 외부 브로커 없이 Agent가 Dhonomos에 직접 MQTT 5.0으로 접속한다. 공용 첫 접속 계정과 수용 정책(`--onboarding`, `--allowed-oui`)으로 CWMP처럼 미리 등록하지 않은 장비도 받는다. 외부 브로커 모드와 동시에 켤 수 있다.
 ```bash
@@ -100,7 +122,11 @@ Agent 쪽 설정: Transport MQTT, 호스트·포트, 위 Username/Password, Cont
 - Agent의 EndpointID는 TLS 클라이언트 인증서의 SAN → CONNECT의 `usp-endpoint-id` 사용자 속성(TR-369 MQTT 5.0 Agent는 항상 보낸다) → 첫 Record의 `from_id` 순으로 정한다. 공용 계정에서는 `usp-endpoint-id`가 인증되지 않은 주장이므로, 운영에서는 장비 인증서(wss와 같은 USP CA)를 쓴다. 같은 EndpointID의 새 연결은 예전 연결을 DISCONNECT 0x8E로 끊는다 — 같은 EID를 가진 두 장비는 서로를 계속 끊는다.
 - Agent는 Controller 토픽(또는 `<Controller 토픽>/<EndpointID>`)에만 쓸 수 있다. 와일드카드·공유 구독, QoS 2, retained 메시지는 거절한다. 메시지는 저장하지 않는다: 접속하지 않은 Agent에게 보내려던 작업은 다음 접속 때 다시 나간다.
 - 연결이 끊기면(소켓 종료, Keep Alive의 1.5배 무응답) Controller가 바로 안다. 마지막 접속 시각(`last_contact_at`)은 그 연결에서 마지막으로 받은 시각이다.
-- MQTT 3.1.1 클라이언트는 아직 받지 않는다(예정).
+- MQTT 3.1.1 Agent도 받는다(MQTT 3.1은 받지 않는다). 3.1.1에는 속성이 없어서:
+  - reply-to 토픽은 PUBLISH 토픽 끝에 `/reply-to=<토픽>`으로 붙고 그 안의 `/`는 `%2F`로 쓴다(TR-369 MQTT 바인딩). 이것이 없는 3.1.1 PUBLISH는 버린다.
+  - Agent는 CONNACK에서 토픽을 배우지 못한다 → 장비에 토픽을 설정하고 `<자기 토픽>/#`을 구독하게 한다(허락하는 유일한 와일드카드 필터, 3.1.1만).
+  - EndpointID는 클라이언트 인증서나 첫 Record에서 정한다(사용자 속성 없음).
+  - 같은 EndpointID의 새 연결이 오면 예전 연결은 그냥 닫는다.
 
 obuspa 컨테이너로 확인하기(`deploy/obuspa/factory_reset_mqtt_broker.txt`):
 ```bash

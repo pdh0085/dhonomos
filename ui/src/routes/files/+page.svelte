@@ -2,10 +2,11 @@
 	import { api, ago, bytes, type StoredFile } from '$lib/api';
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import { m } from '$lib/messages';
-	import { session } from '$lib/session.svelte';
+	import { formatTimeFull } from '$lib/time';
+	import { canFleet } from '$lib/roles';
 
-	// Change shared files -> account without device scope only.
-	const canChange = $derived(!session.me?.scope);
+	// Change shared files -> operator+ and no device scope (server refuses others).
+	const canChange = $derived(canFleet('operator'));
 
 	let files = $state<StoredFile[] | null>(null);
 	let error = $state<unknown>(null);
@@ -123,8 +124,10 @@
 						<td class="px-3 py-2 font-mono text-xs" data-label={m.files.sha256} title={f.sha256}
 							>{f.sha256.slice(0, 16)}…</td
 						>
-						<td class="px-3 py-2 text-slate-500" data-label={m.files.uploaded} title={f.created_at}
-							>{ago(f.created_at)}</td
+						<td
+							class="px-3 py-2 text-slate-500"
+							data-label={m.files.uploaded}
+							title={formatTimeFull(f.created_at)}>{ago(f.created_at)}</td
 						>
 						<td class="px-3 py-2"
 							>{#if canChange}<button

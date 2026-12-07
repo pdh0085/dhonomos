@@ -33,6 +33,10 @@ tokio.workspace = true
 tokio-rustls.workspace = true
 tracing.workspace = true
 
+# STUN reply / UDP CR from the request's destination address. Elsewhere -> plain send_to.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+nix.workspace = true
+
 [dev-dependencies]
 rcgen.workspace = true
 rustls.workspace = true

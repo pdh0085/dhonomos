@@ -10,11 +10,25 @@ export const m = {
 		files: 'Files',
 		audit: 'Audit log',
 		wireguard: 'WireGuard',
-		menu: 'Menu'
+		menu: 'Menu',
+		unackedTitle: 'Active alarms not yet acknowledged'
+	},
+	contact: {
+		states: {
+			connected: 'Connected',
+			on_time: 'On time',
+			overdue: 'Overdue',
+			never: 'Never seen'
+		} as Record<string, string>,
+		title: (last: string) => `Last contact: ${last}`,
+		threshold: (text: string) => `Overdue after ${text} without contact`,
+		card: 'Contact',
+		cardLink: (state: string) => `List active devices: ${state}`
 	},
 	overview: {
 		title: 'Overview',
 		active: 'Active devices',
+		byProtocolAll: (text: string) => `All statuses: ${text}`,
 		online: 'Heard from',
 		m15: 'last 15 min',
 		h1: 'last hour',
@@ -33,6 +47,8 @@ export const m = {
 		jobs: (n: number) => `${n} job${n === 1 ? '' : 's'} running`,
 		alarms: 'Active alarms',
 		noAlarms: 'None',
+		noRules: 'No alarm rules',
+		noRulesHint: 'Nothing can raise an alarm until rules exist.',
 		versions: 'Software versions',
 		protocols: 'Protocols',
 		wireguard: 'WireGuard',
@@ -139,6 +155,11 @@ export const m = {
 		valid: 'Valid.',
 		save: 'Save',
 		saved: (rev: number) => `Saved as revision ${rev}.`,
+		unrestrictedTitle: 'Save an unrestricted preset?',
+		unrestrictedBody: 'This preset has no device conditions. It runs on every device',
+		unrestrictedAlways: 'at every contact (every Inform or USP connect).',
+		unrestrictedOn: (events: string) => `on ${events}.`,
+		saveAnyway: 'Save anyway',
 		remove: 'Delete',
 		confirmRemove: (name: string) => `Delete the preset ${name}? It stays in the history.`,
 		test: 'Test this preset',
@@ -147,6 +168,19 @@ export const m = {
 		history: 'History',
 		deleted: 'deleted',
 		restore: 'Load into editor',
+		changes: 'Changes',
+		changesTitle: (rev: number, prev: number | null) =>
+			prev === null ? `Revision ${rev}` : `Revision ${prev} → ${rev}`,
+		firstVersion: 'First version',
+		deletedHere: 'Deleted in this revision',
+		noFieldChanged: 'No field changed (only the revision number)',
+		noVisibleFieldChanged: 'No visible field changed',
+		maskedNote: 'Masked secrets cannot be compared; a secret may have changed.',
+		olderNotLoaded: 'Older revisions are not loaded (the history shows the last 100)',
+		before: 'Before',
+		after: 'After',
+		added: 'added',
+		removed: 'removed',
 		badJson: (e: string) => `Tasks: ${e}`,
 		badPair: (p: string) => `Cannot read "${p}" (use key=value)`,
 		name: 'Name',
@@ -212,6 +246,7 @@ export const m = {
 		from: (t: string) => `from ${t}`,
 		by: (who: string) => `by ${who}`,
 		end: 'End now',
+		confirmAll: (min: number) => `Silence every alarm rule on every device for ${min} minutes?`,
 		durations: [
 			[30, '30 minutes'],
 			[60, '1 hour'],
@@ -231,7 +266,9 @@ export const m = {
 		cancel: 'Cancel',
 		close: 'Close',
 		confirm: 'Confirm',
-		back: 'Back to devices'
+		back: 'Back to devices',
+		viewOnly: 'Your role can view this but not change it.',
+		needsRole: (role: string) => `This page needs the ${role} role.`
 	},
 	errors: {
 		network: 'Cannot reach the Dhonomos API.',
@@ -318,7 +355,22 @@ export const m = {
 		disable: 'Disable',
 		enable: 'Enable',
 		resetPassword: 'New password',
-		newPasswordPrompt: 'New password (at least 10 characters):',
+		newPasswordTitle: (u: string) => `New password for ${u}`,
+		newPassword: 'New password (at least 10 characters)',
+		newPasswordAgain: 'New password again',
+		passwordShort: 'The password must have at least 10 characters.',
+		passwordMismatch: 'The two passwords do not match.',
+		confirmRole: (u: string, from: string, to: string) =>
+			`Change ${u}'s role from ${from} to ${to}?`,
+		confirmRoleAdmin: 'Admins manage users, keys and certificates.',
+		confirmDisable: (u: string) => `Disable ${u}? They are signed out and cannot sign in.`,
+		confirmRevoke: (k: string) => `Revoke the key ${k}? Programs using it are refused at once.`,
+		confirmRevokeSelf: 'You are signed in with this key and will be signed out.',
+		copy: 'Copy',
+		copied: 'Copied',
+		createdBy: 'Created by',
+		showRevoked: (n: number) => `Show revoked (${n})`,
+		noKeys: 'No API keys.',
 		remove: 'Delete',
 		confirmRemove: (u: string) => `Delete the account ${u}?`,
 		lastLogin: 'Last login',
@@ -337,7 +389,7 @@ export const m = {
 			'Viewers and operators can be limited to some devices: tag:<tag>, <attribute>=<value>, protocol:cwmp|usp, oui:<OUI>, product_class:<class>, separated by commas. A device must meet every condition. Empty: all devices.',
 		allDevices: 'all devices',
 		editScope: 'Scope',
-		scopePrompt: 'Device scope (empty: all devices), e.g. tag:east, region=busan',
+		scopeTitle: (u: string) => `Device scope of ${u}`,
 		scopeBadge: (s: string) => `Scope: ${s}`,
 		scopeBadgeHelp: 'You see and act on these devices only.',
 		twoFactor: 'Two-factor',
@@ -422,6 +474,7 @@ export const m = {
 		importApply: (n: number) => `Update ${n} devices`,
 		importDone: (n: number) => `${n} devices updated.`,
 		empty: 'No devices have contacted the ACS yet.',
+		noMatch: 'No devices match the search or filters.',
 		serial: 'Serial number',
 		protocol: 'Protocol',
 		oui: 'OUI',
@@ -597,6 +650,62 @@ export const m = {
 		adminOnly: 'Issuing and revoking need the admin role.',
 		disabled: 'Certificate issuance is not enabled on this server (--usp-ca-dir).'
 	},
+	trust: {
+		title: 'Controller trust',
+		intro:
+			'How far this Agent trusts the server as its USP Controller, and the roles it gave. Read on each USP connect.',
+		states: {
+			trusted: 'Trusted',
+			untrusted: 'Untrusted',
+			unknown: 'Trust unknown'
+		} as Record<string, string>,
+		notRead: 'Not read yet: the trust state is read on the next USP connect.',
+		roles: 'Roles given to this Controller',
+		noRoles: 'No roles reported.',
+		requestRole: 'Request role',
+		addCertificate: 'Add certificate',
+		addCertificateHint: "Adds this Controller's current TLS certificate to the Agent.",
+		certificateAdded: (controller: string) => `Certificate added (${controller}).`,
+		viewerOnly: 'Requesting a role needs the operator or admin role.',
+		challenge: 'Challenge',
+		challengeNone: (when: string) =>
+			`No challenges in the stored parameters (${when}). Read from the device, or type a challenge path or Alias.`,
+		challengePath: 'Challenge path or Alias',
+		request: 'Request',
+		instruction: 'Instruction from the device',
+		instructionHidden: (type: string) =>
+			`The device gave an instruction of type ${type}; it cannot be shown here.`,
+		valueType: (type: string) => `Expected value type: ${type}`,
+		value: 'Value',
+		addMine: "Add this Controller's certificate",
+		send: 'Send',
+		waiting: 'Waiting for the device...',
+		timeout: 'The device has not answered yet; see the Tasks tab.',
+		granted: 'Role granted',
+		assigned: 'Assigned roles',
+		certYes: 'Certificate added: yes',
+		certNo: 'Certificate added: no',
+		failed: (state: string) => `The task ended as ${state}.`,
+		tableStored: 'Roles and permissions on the device (stored parameters)',
+		storedAt: (time: string) => `Stored ${time}`,
+		neverStored: 'Never read from the device.',
+		neverStoredShort: 'never read from the device',
+		tableNote:
+			'Every role defined on the device. The roles given to this Controller are in the box above.',
+		cardVsTable: 'The table below may be older: it shows the stored parameters.',
+		reload: 'Reload',
+		readDevice: 'Read from device',
+		tableEmpty: 'The device does not show its roles to this Controller.',
+		role: 'Role',
+		enable: 'Enable',
+		targets: 'Targets',
+		param: 'Param',
+		obj: 'Obj',
+		instObj: 'InstantiatedObj',
+		commandEvent: 'CommandEvent',
+		order: 'Order',
+		noPermissions: 'No permissions listed.'
+	},
 	device: {
 		tabs: {
 			parameters: 'Parameters',
@@ -629,7 +738,23 @@ export const m = {
 			string
 		>,
 		confirmRetire: 'Retired devices are refused by the ACS. Continue?',
+		confirmQuarantine:
+			'Quarantine this device? It keeps connecting but gets no tasks until it is activated.',
+		confirmReplace: (who: string, protocol: string, model: string) =>
+			`Replace this device with ${who} (${protocol}, ${model})? Configuration is copied to it and this device is retired.`,
 		wakeResult: (r: string) => `Connection request: ${r}`,
+		staleSince: (time: string) => `Could not refresh. Showing data from ${time}.`,
+		latestOnly: (n: number) => `Showing the latest ${n}.`,
+		twin: (protocol: string) => `Same serial over ${protocol}`,
+		moreDetails: 'More details',
+		lessDetails: 'Fewer details',
+		showDetails: 'Show details',
+		hideDetails: 'Hide details',
+		// `methods` in server order (XMPP, HTTP, UDP); empty -> nothing to wake with.
+		crSummary: (methods: string[]) =>
+			methods.length
+				? `Would wake via ${methods.join(', then ')}`
+				: 'No connection request address',
 		connection: {
 			title: 'Connection request',
 			intro: 'How Dhonomos can wake this device so that it opens a session, and how it last did.',
@@ -695,7 +820,8 @@ export const m = {
 		writable: 'Writable',
 		updated: 'Updated',
 		empty: 'No parameters stored for this prefix.',
-		shown: (n: number, total: number) => `${n} of ${total} parameters`
+		shown: (n: number, total: number) => `${n} of ${total} parameters`,
+		count: (n: number) => `${n} parameters`
 	},
 	tasks: {
 		empty: 'No tasks yet.',
@@ -706,6 +832,21 @@ export const m = {
 		resultFull: 'Result',
 		trace: 'Trace',
 		noTrace: 'No trace (queued before traces were recorded).',
+		// Our own words; next step for common CWMP faults.
+		faultHints: {
+			9001: 'The device refused the request: check the credentials and permissions set on the device.',
+			9002: 'Error inside the device: retry later and check the device logs.',
+			9003: 'The device rejected the arguments: check the names and values.',
+			9005: 'The device does not know this parameter name: check the path for its data model.',
+			9006: 'Wrong value type: pick the type the device stores for this parameter.',
+			9007: 'Value out of range or in the wrong format for this parameter.',
+			9008: 'This parameter is read-only on the device.'
+		} as Record<number, string>,
+		automaticHidden: (n: number) => `${n} automatic task${n === 1 ? '' : 's'} hidden`,
+		automaticShown: (n: number) => `${n} automatic task${n === 1 ? '' : 's'} shown`,
+		showAutomatic: 'Show',
+		hideAutomatic: 'Hide',
+		loadOlder: 'Load older',
 		attempt: (n: number) => `attempt ${n}`,
 		steps: {
 			queued: 'Queued',
@@ -736,7 +877,14 @@ export const m = {
 			factory_reset: 'Factory reset',
 			download: 'Download file (firmware)',
 			operate: 'Run command',
-			diagnostic: 'Run diagnostic'
+			diagnostic: 'Run diagnostic',
+			schedule_inform: 'Schedule an Inform',
+			schedule_download: 'Download in a time window',
+			cancel_transfer: 'Cancel a waiting transfer',
+			get_queued_transfers: 'List queued transfers',
+			install_du: 'Install software module',
+			update_du: 'Update software module',
+			uninstall_du: 'Uninstall software module'
 		} as Record<string, string>,
 		fields: {
 			path: 'Parameter or object path',
@@ -746,6 +894,7 @@ export const m = {
 			secretHint:
 				'Stored encrypted and kept out of the parameter snapshot; needs the server to run with --secrets-key.',
 			type: 'Type',
+			typeFromStored: (t: string) => `Stored type: ${t}`,
 			object: 'Object path',
 			url: 'File URL',
 			fileType: 'File type',
@@ -769,9 +918,35 @@ export const m = {
 				wifi_neighbors: 'Wi-Fi neighbours'
 			} as Record<string, string>,
 			target: 'Host or URL',
-			count: 'Repetitions (optional)'
+			count: 'Repetitions (optional)',
+			delaySeconds: 'Delay (seconds)',
+			windowStart: 'Window start (minutes from now)',
+			windowEnd: 'Window end (minutes from now)',
+			windowInvalid: 'The window must start before it ends and end within 1200 minutes.',
+			mode: 'Mode',
+			modes: {
+				'1 At Any Time': 'At any time',
+				'2 Immediately': 'Immediately',
+				'3 When Idle': 'When idle',
+				'4 Confirmation Needed': 'Ask the user first'
+			} as Record<string, string>,
+			userMessage: 'Message to the user (optional)',
+			transfer: 'Transfer',
+			transfersLoading: 'Loading transfers…',
+			transfersError: (e: string) => `Could not load the device's tasks: ${e}`,
+			noWaitingTransfer: "No transfer is waiting for the device's report.",
+			uuid: 'UUID',
+			uuidOptional: 'UUID (optional)',
+			executionEnv: 'Execution environment path (optional)',
+			executionEnvCwmp: 'Execution environment path (optional, CWMP only)',
+			version: 'Version (optional)',
+			username: 'Username (optional)',
+			password: 'Password (optional)',
+			noSource: 'No new file'
 		},
 		confirmFactoryReset: 'Factory reset erases all settings on the device. Continue?',
+		confirmReboot: 'Reboot this device? It drops its connections for a few minutes.',
+		confirmDownload: 'Send this file to the device? Firmware is installed and the device reboots.',
 		viaJob: 'from job'
 	},
 	jobs: {
@@ -812,11 +987,79 @@ export const m = {
 		verifyMinutes: 'Minutes to report it',
 		expiryHours: 'Give up on a device after (hours)',
 		window: 'Daily window (optional)',
-		windowStart: 'From (HH:MM)',
-		windowEnd: 'To (HH:MM)',
-		utcOffset: 'UTC offset (minutes)',
-		start: 'Create and start',
+		windowStart: 'From',
+		windowEnd: 'To',
+		windowHint: 'HH:MM; leave both empty for no window',
+		windowBoth: 'Set both window times or neither.',
+		windowSame: 'From and To must differ.',
+		timeZone: 'Time zone',
+		/** Zone select option: `Europe/Berlin (UTC+01:00)`. */
+		zoneOption: (zone: string, offset: string) => `${zone} (${offset})`,
+		/** `Next window: 2026-12-05 01:00–05:00 Europe/Berlin`. */
+		nextWindow: (date: string, start: string, end: string, zone: string) =>
+			`Next window: ${date} ${start}–${end} ${zone}`,
+		/** Minutes east of UTC -> `UTC+09:00`. */
+		offset: (min: number) => {
+			const a = Math.abs(min);
+			const hh = String(Math.floor(a / 60)).padStart(2, '0');
+			const mm = String(a % 60).padStart(2, '0');
+			return `UTC${min < 0 ? '-' : '+'}${hh}:${mm}`;
+		},
+		chooseTask: 'Choose a task…',
+		chooseFile: 'Choose a file…',
+		allActive: 'All active devices',
+		targetRequired: 'Set a target or tick All active devices',
+		start: 'Review and start',
 		draft: 'Save as draft',
+		review: {
+			title: 'Start this job?',
+			task: 'Task',
+			target: 'Target',
+			devices: 'Devices',
+			policy: 'Rollout',
+			window: 'Window',
+			file: 'File',
+			version: 'Version',
+			parameter: 'Parameter',
+			type: 'Type',
+			value: 'Value',
+			masked: '********',
+			path: 'Path',
+			command: 'Command',
+			counting: 'Counting matching devices…',
+			count: (n: number) => `${n.toLocaleString()} device${n === 1 ? '' : 's'}`,
+			sample: 'For example',
+			none: 'No device matches; nothing to start.',
+			stages: (s: number[]) => s.map((p) => `${p}%`).join(' → '),
+			yes: 'yes',
+			no: 'no',
+			verifyIn: (v: string, min: number) => `${v} within ${min} min`,
+			notChecked: 'not checked',
+			off: 'off',
+			hours: (h: number) => `${h} h`,
+			daily: (start: string, end: string, offset: string) =>
+				`Daily between ${start} and ${end} (${offset})`,
+			noWindow: 'No window: devices are contacted as soon as the job starts',
+			neverOpen: (start: string) => `Never open (From equals To, ${start})`,
+			confirm: (n: number) => `Type ${n} to start`,
+			mismatch: (n: number) => `Type the number of devices (${n}) to enable the button.`,
+			submit: 'Start job',
+			working: 'Starting…',
+			draftInstead: 'Save as draft instead'
+		},
+		record: {
+			title: 'Change record',
+			createdBy: 'Created by',
+			created: 'Created',
+			started: 'Started',
+			finished: 'Finished',
+			target: 'Target',
+			task: 'Task',
+			policy: 'Rollout',
+			window: 'Window',
+			reason: 'Reason'
+		},
+		fourEyesNote: 'Four-eyes: another person must start or approve this job.',
 		actions: {
 			start: 'Start',
 			pause: 'Pause',
@@ -825,6 +1068,10 @@ export const m = {
 			cancel: 'Cancel job'
 		} as Record<string, string>,
 		confirmCancel: 'Cancel this job? Devices not yet reached are skipped.',
+		confirmApprove: (next?: number) =>
+			next !== undefined
+				? `Approve the next stage? It extends the job to ${next}% of its devices.`
+				: 'Approve the next stage?',
 		counts: {
 			queued: 'Queued',
 			dispatched: 'In progress',
@@ -834,6 +1081,22 @@ export const m = {
 			cancelled: 'Cancelled'
 		} as Record<string, string>,
 		failures: 'Failed devices',
+		failuresShown: (shown: number, total: number) =>
+			`Failed devices (${shown.toLocaleString()} of ${total.toLocaleString()})`,
+		loadMore: 'Load more',
+		byErrorLoaded: (shown: number) =>
+			`By error (the ${shown.toLocaleString()} loaded failure${shown === 1 ? '' : 's'})`,
+		noErrorText: '(no error text)',
+		other: 'Other',
+		retry: 'Retry failed devices',
+		retryConfirm: (n: number) =>
+			`Create a draft job for the ${n.toLocaleString()} failed device${n === 1 ? '' : 's'} with the same task and policy?`,
+		retryMasked:
+			'This job sent secret values, which are not shown again. Create the retry on New job and enter them.',
+		retryUrl:
+			"This job's URL is shown shortened (credentials and query hidden), so it cannot be resent as is. Create the retry on New job.",
+		retryNone: 'No failed devices found any more.',
+		retryCreating: 'Creating…',
 		noFailures: 'No failures.',
 		device: 'Device',
 		error: 'Error',
@@ -1111,6 +1374,7 @@ export const m = {
 		actor: 'Actor',
 		action: 'Action',
 		target: 'Target',
-		detail: 'Detail'
+		detail: 'Detail',
+		ownOnly: 'You see only your own actions. Admins see every record.'
 	}
 };

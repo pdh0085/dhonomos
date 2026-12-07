@@ -922,7 +922,7 @@ async fn a_device_behind_cgnat_is_woken_over_udp_from_the_stun_socket_under_the_
             Duration::from_secs(30),
         )
         .with_address_policy(policy)
-        .with_udp(stun.clone())
+        .with_udp(stun.clone(), dhonomos_core::nat::BindingSources::default())
     };
     // Refused by policy: deny list holds the address, allow list does not,
     // built-in deny list (loopback; lab address stands for a public one).

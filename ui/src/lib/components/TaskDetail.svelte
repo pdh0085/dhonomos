@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { Task } from '$lib/api';
 	import { m } from '$lib/messages';
+	import { formatTimeFull } from '$lib/time';
 
 	let { task }: { task: Task } = $props();
 
@@ -22,7 +23,6 @@
 		expired: 'bg-slate-400'
 	};
 
-	const time = (iso: string) => new Date(iso).toLocaleString();
 	const pretty = (v: unknown) => JSON.stringify(v, null, 2);
 </script>
 
@@ -43,7 +43,7 @@
 									>· {m.tasks.attempt(s.attempt)}</span
 								>{/if}
 						</div>
-						<div class="text-xs text-slate-500">{time(s.at)}</div>
+						<div class="text-xs text-slate-500">{formatTimeFull(s.at)}</div>
 						{#if s.detail && s.step !== 'queued'}<div
 								class="font-mono text-xs break-all text-red-800"
 							>

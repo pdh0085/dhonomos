@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+jiff.workspace = true
 metrics.workspace = true
 dhonomos-core.workspace = true
 dhonomos-store.workspace = true

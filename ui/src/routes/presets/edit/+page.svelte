@@ -10,8 +10,13 @@
 		type ScriptTrace as Trace
 	} from '$lib/api';
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
+	import { formatTimeFull } from '$lib/time';
+	import Modal from '$lib/components/Modal.svelte';
 	import ScriptTrace from '$lib/components/ScriptTrace.svelte';
 	import { m } from '$lib/messages';
+	import { can, canFleet } from '$lib/roles';
+	import { session } from '$lib/session.svelte';
+	import { diff, type DiffRow } from '$lib/jsondiff';
 
 	const EVENTS = [
 		'0 BOOTSTRAP',
@@ -22,11 +27,17 @@
 		'USP CONNECT'
 	];
 
+	// Save/delete/import: server refuses viewers and scoped callers. Check + test (POST,
+	// no store write): operator, scope allowed. Role unknown -> both false.
+	const writer = $derived(canFleet('operator'));
+	const tester = $derived(can('operator'));
+
 	// Preset in edit. Not stored yet -> `revision` 0.
 	const existing = page.url.searchParams.get('name');
 	let name = $state(existing ?? '');
 	let revision = $state(0);
-	let enabled = $state(true);
+	// New preset: disabled + no tasks -> no fleet-wide run by mistake (ADR-116).
+	let enabled = $state(false);
 	let priority = $state(0);
 	let once = $state(false);
 	let events = $state<string[]>([]);
@@ -38,7 +49,7 @@
 	let attributes = $state('');
 	let deviceAge = $state<'any' | 'new' | 'known'>('any');
 	let mode = $state<'tasks' | 'script'>('tasks');
-	let tasks = $state('[\n  {"kind": "reboot"}\n]');
+	let tasks = $state('[]');
 	let script = $state('pub fn main(device, args) {\n    \n}\n');
 	let args = $state('');
 
@@ -46,6 +57,34 @@
 	let notice = $state('');
 	let noticeOk = $state(false);
 	let history = $state<PresetRevision[]>([]);
+	let confirmOpen = $state(false);
+	// History row (list index) with "Changes" open. 1 at a time.
+	// Index, not revision: delete + recreate restarts at rev 1 -> same number twice.
+	let openRow = $state<number | null>(null);
+
+	type Changes =
+		| { kind: 'deleted' }
+		| { kind: 'notLoaded' }
+		| { kind: 'diff'; prev: number | null; rows: DiffRow[]; masked: boolean };
+
+	// API masks secrets as `********` -> equal mask != equal secret.
+	const MASK = '********';
+
+	// Compare with closest older non-deleted revision. History = newest first.
+	// None + oldest listed = rev 1 -> first version, all leaves added.
+	// None + oldest listed > 1 -> API limit (last 100) cut the base -> no diff.
+	function changesOf(i: number): Changes {
+		const def = history[i].definition;
+		if (!def) return { kind: 'deleted' };
+		const older = history.slice(i + 1).find((h) => h.definition);
+		if (!older && history[history.length - 1].revision !== 1) return { kind: 'notLoaded' };
+		return {
+			kind: 'diff',
+			prev: older?.revision ?? null,
+			rows: diff(older?.definition ?? undefined, def),
+			masked: JSON.stringify([older?.definition ?? null, def]).includes(MASK)
+		};
+	}
 
 	let testDevice = $state('');
 	let testEvents = $state<string[]>(['1 BOOT']);
@@ -159,8 +198,44 @@
 		}
 	}
 
-	async function save(e: SubmitEvent) {
+	/** No device condition set. Events do not count (they only pick the contact). */
+	const unrestricted = () =>
+		!oui.trim() &&
+		!productClass.trim() &&
+		!version.trim() &&
+		!list(tags).length &&
+		!list(attributes).length &&
+		deviceAge === 'any';
+
+	const allEvents = () => [...events, ...list(otherEvents)];
+
+	// Enter in a single-line input -> implicit submit = Save. Block it; textareas keep Enter.
+	// Listener via $effect, not onkeydown attr -> no a11y warning on <form>.
+	let mainForm = $state<HTMLFormElement | null>(null);
+	$effect(() => {
+		const f = mainForm;
+		if (!f) return;
+		const stop = (e: KeyboardEvent) => {
+			if (e.key === 'Enter' && e.target instanceof HTMLInputElement) e.preventDefault();
+		};
+		f.addEventListener('keydown', stop);
+		return () => f.removeEventListener('keydown', stop);
+	});
+
+	// Enabled + no device condition -> runs on every device -> ask first (ADR-116, U1).
+	function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (!writer) return;
+		if (enabled && unrestricted()) confirmOpen = true;
+		else doSave();
+	}
+
+	async function saveAnyway() {
+		confirmOpen = false;
+		await doSave();
+	}
+
+	async function doSave() {
 		try {
 			const sp = await api.savePreset(name.trim(), definition(), revision);
 			revision = sp.revision ?? 0;
@@ -207,11 +282,16 @@
 <h1 class="mt-2 text-xl font-semibold">
 	{existing ? m.presets.editTitle(existing) : m.presets.newTitle}
 </h1>
+{#if session.me && !writer}
+	<p class="mt-2 text-sm text-slate-600">{m.common.viewOnly}</p>
+{/if}
 
+<!-- No Save -> inputs stay editable (Check/Test run on the edited form); nothing is stored.
+     New preset without Save -> no form at all. -->
 {#if loadError}
 	<div class="mt-4"><ErrorBox error={loadError} onretry={load} /></div>
-{:else}
-	<form onsubmit={save} class="mt-4 space-y-4">
+{:else if existing || writer}
+	<form bind:this={mainForm} onsubmit={save} class="mt-4 space-y-4">
 		<div class="grid gap-4 rounded-md border border-slate-200 bg-white p-4 md:grid-cols-4">
 			<label class="{label} md:col-span-2">
 				<span class={hint}>{m.presets.name}</span>
@@ -335,16 +415,20 @@
 		</fieldset>
 
 		<div class="flex flex-wrap items-center gap-2 text-sm">
-			<button class="rounded bg-teal-700 px-4 py-2.5 text-white hover:bg-teal-800 md:py-2"
-				>{m.presets.save}</button
-			>
-			<button
-				type="button"
-				onclick={check}
-				class="rounded border border-slate-300 px-4 py-2.5 hover:bg-slate-100 md:py-2"
-				>{m.presets.validate}</button
-			>
-			{#if existing}
+			{#if writer}
+				<button class="rounded bg-teal-700 px-4 py-2.5 text-white hover:bg-teal-800 md:py-2"
+					>{m.presets.save}</button
+				>
+			{/if}
+			{#if tester}
+				<button
+					type="button"
+					onclick={check}
+					class="rounded border border-slate-300 px-4 py-2.5 hover:bg-slate-100 md:py-2"
+					>{m.presets.validate}</button
+				>
+			{/if}
+			{#if existing && writer}
 				<button
 					type="button"
 					onclick={remove}
@@ -364,81 +448,173 @@
 		{/if}
 	</form>
 
-	<h2 class="mt-8 text-lg font-semibold">{m.presets.test}</h2>
-	<p class="text-sm text-slate-600">{m.presets.testIntro}</p>
-	<form
-		onsubmit={test}
-		class="mt-3 flex flex-wrap items-end gap-4 rounded-md border border-slate-200 bg-white p-4 text-sm"
-	>
-		<label class="block w-full md:w-auto">
-			<span class="text-slate-600">{m.presets.device}</span>
-			<input
-				bind:value={testDevice}
-				required
-				class="mt-1 block w-full rounded border-slate-300 font-mono text-sm md:w-80"
-			/>
-		</label>
-		<fieldset>
-			<legend class="text-slate-600">{m.presets.events}</legend>
-			<div class="mt-1 flex flex-wrap gap-3">
-				{#each EVENTS as ev (ev)}
-					<label class="flex items-center gap-1"
-						><input type="checkbox" value={ev} bind:group={testEvents} />{ev}</label
+	{#if confirmOpen}
+		<Modal title={m.presets.unrestrictedTitle} onclose={() => (confirmOpen = false)}>
+			<div class="space-y-4">
+				<p class="rounded border border-amber-300 bg-amber-50 px-3 py-2 font-medium text-amber-900">
+					{m.presets.unrestrictedBody}
+					{allEvents().length
+						? m.presets.unrestrictedOn(allEvents().join(', '))
+						: m.presets.unrestrictedAlways}
+				</p>
+				<div class="flex flex-wrap gap-2">
+					<button
+						type="button"
+						onclick={saveAnyway}
+						class="rounded bg-teal-700 px-4 py-2 text-white hover:bg-teal-800"
+						>{m.presets.saveAnyway}</button
 					>
-				{/each}
+					<button
+						type="button"
+						onclick={() => (confirmOpen = false)}
+						class="rounded border border-slate-300 bg-white px-4 py-2 hover:bg-slate-50"
+						>{m.common.cancel}</button
+					>
+				</div>
 			</div>
-		</fieldset>
-		<label class="flex items-center gap-1"
-			><input type="checkbox" bind:checked={testNew} />{m.presets.newDevice}</label
+		</Modal>
+	{/if}
+
+	{#if tester}
+		<h2 class="mt-8 text-lg font-semibold">{m.presets.test}</h2>
+		<p class="text-sm text-slate-600">{m.presets.testIntro}</p>
+		<form
+			onsubmit={test}
+			class="mt-3 flex flex-wrap items-end gap-4 rounded-md border border-slate-200 bg-white p-4 text-sm"
 		>
-		<button class="rounded bg-teal-700 px-4 py-2.5 text-white hover:bg-teal-800 md:px-3 md:py-1.5"
-			>{m.presets.run}</button
-		>
-	</form>
-	{#if testError}
-		<div class="mt-3"><ErrorBox error={testError} onretry={() => (testError = null)} /></div>
-	{:else if testResult}
-		{#if testResult.items.length === 0 && testResult.scripts.length === 0}
-			<p class="mt-3 text-sm text-slate-500">{m.presets.noMatch}</p>
-		{/if}
-		{#if testResult.items.length}
-			<ul class="mt-3 space-y-1 rounded-md border border-slate-200 bg-white p-3 text-sm">
-				{#each testResult.items as it, i (i)}
-					<li>
-						<span class="font-medium">{it.kind}</span>
-						<span class="ml-2 font-mono text-xs break-all md:break-normal"
-							>{JSON.stringify(it.payload)}</span
+			<label class="block w-full md:w-auto">
+				<span class="text-slate-600">{m.presets.device}</span>
+				<input
+					bind:value={testDevice}
+					required
+					class="mt-1 block w-full rounded border-slate-300 font-mono text-sm md:w-80"
+				/>
+			</label>
+			<fieldset>
+				<legend class="text-slate-600">{m.presets.events}</legend>
+				<div class="mt-1 flex flex-wrap gap-3">
+					{#each EVENTS as ev (ev)}
+						<label class="flex items-center gap-1"
+							><input type="checkbox" value={ev} bind:group={testEvents} />{ev}</label
 						>
-						{#if !it.would_queue}<span class="ml-2 text-xs text-slate-500"
-								>{m.presets.alreadyRan}</span
-							>{/if}
-					</li>
-				{/each}
-			</ul>
+					{/each}
+				</div>
+			</fieldset>
+			<label class="flex items-center gap-1"
+				><input type="checkbox" bind:checked={testNew} />{m.presets.newDevice}</label
+			>
+			<button class="rounded bg-teal-700 px-4 py-2.5 text-white hover:bg-teal-800 md:px-3 md:py-1.5"
+				>{m.presets.run}</button
+			>
+		</form>
+		{#if testError}
+			<div class="mt-3"><ErrorBox error={testError} onretry={() => (testError = null)} /></div>
+		{:else if testResult}
+			{#if testResult.items.length === 0 && testResult.scripts.length === 0}
+				<p class="mt-3 text-sm text-slate-500">{m.presets.noMatch}</p>
+			{/if}
+			{#if testResult.items.length}
+				<ul class="mt-3 space-y-1 rounded-md border border-slate-200 bg-white p-3 text-sm">
+					{#each testResult.items as it, i (i)}
+						<li>
+							<span class="font-medium">{it.kind}</span>
+							<span class="ml-2 font-mono text-xs break-all md:break-normal"
+								>{JSON.stringify(it.payload)}</span
+							>
+							{#if !it.would_queue}<span class="ml-2 text-xs text-slate-500"
+									>{m.presets.alreadyRan}</span
+								>{/if}
+						</li>
+					{/each}
+				</ul>
+			{/if}
+			{#each testResult.scripts as t, i (i)}
+				<div class="mt-3 rounded-md border border-slate-200 bg-white p-3">
+					<ScriptTrace trace={t} />
+				</div>
+			{/each}
 		{/if}
-		{#each testResult.scripts as t, i (i)}
-			<div class="mt-3 rounded-md border border-slate-200 bg-white p-3">
-				<ScriptTrace trace={t} />
-			</div>
-		{/each}
 	{/if}
 
 	{#if history.length}
 		<h2 class="mt-8 text-lg font-semibold">{m.presets.history}</h2>
 		<ul class="mt-2 divide-y divide-slate-100 rounded-md border border-slate-200 bg-white text-sm">
-			{#each history as h (h.revision)}
+			{#each history as h, i (i)}
 				<li class="flex flex-wrap items-center gap-3 px-3 py-2">
 					<span class="font-mono">#{h.revision}</span>
 					<span class="text-slate-600">{h.changed_by ?? '?'}</span>
-					<span class="text-slate-500" title={h.changed_at}>{ago(h.changed_at)}</span>
+					<span class="text-slate-500" title={formatTimeFull(h.changed_at)}
+						>{ago(h.changed_at)}</span
+					>
 					{#if h.deleted}<span class="text-xs text-red-700">{m.presets.deleted}</span>{/if}
 					{#if !h.enabled}<span class="text-xs text-slate-500">{m.presets.disabled}</span>{/if}
-					{#if h.definition && h.revision !== revision}
+					<button
+						onclick={() => (openRow = openRow === i ? null : i)}
+						aria-expanded={openRow === i}
+						class="ml-auto py-2 text-xs text-teal-800 hover:underline md:py-0"
+						>{m.presets.changes}</button
+					>
+					{#if writer && h.definition && h.revision !== revision}
 						<button
 							onclick={() => h.definition && fill(h.definition)}
-							class="ml-auto py-2 text-xs text-teal-800 hover:underline md:py-0"
-							>{m.presets.restore}</button
+							class="py-2 text-xs text-teal-800 hover:underline md:py-0">{m.presets.restore}</button
 						>
+					{/if}
+					{#if openRow === i}
+						{@const c = changesOf(i)}
+						<div class="w-full min-w-0">
+							{#if c.kind === 'deleted'}
+								<p class="text-slate-600">{m.presets.deletedHere}</p>
+							{:else if c.kind === 'notLoaded'}
+								<p class="text-slate-600">{m.presets.olderNotLoaded}</p>
+							{:else}
+								<p class="text-xs text-slate-500">
+									{c.prev === null
+										? m.presets.firstVersion
+										: m.presets.changesTitle(h.revision, c.prev)}
+								</p>
+								{#if c.rows.length === 0}
+									<p class="mt-1 text-slate-600">
+										{c.masked ? m.presets.noVisibleFieldChanged : m.presets.noFieldChanged}
+									</p>
+								{:else}
+									<table class="stack mt-1 min-w-full">
+										<thead class="text-left text-slate-500"
+											><tr
+												><th class="py-1 pr-4">{m.params.path}</th><th class="py-1 pr-4"
+													>{m.presets.before}</th
+												><th class="py-1">{m.presets.after}</th></tr
+											></thead
+										>
+										<tbody>
+											{#each c.rows as r (r.path)}
+												<tr class="border-t border-slate-100 align-top">
+													<td class="py-1 pr-4 font-mono text-xs break-all"
+														><span
+															>{r.path}{#if r.before === null}
+																<span class="font-sans text-green-700">({m.presets.added})</span
+																>{:else if r.after === null}
+																<span class="font-sans text-red-700">({m.presets.removed})</span
+																>{/if}</span
+														></td
+													>
+													<td
+														class="py-1 pr-4 font-mono text-xs break-all"
+														data-label={m.presets.before}>{r.before ?? m.common.none}</td
+													>
+													<td class="py-1 font-mono text-xs break-all" data-label={m.presets.after}
+														>{r.after ?? m.common.none}</td
+													>
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								{/if}
+								{#if c.masked}
+									<p class="mt-1 text-xs text-amber-800">{m.presets.maskedNote}</p>
+								{/if}
+							{/if}
+						</div>
 					{/if}
 				</li>
 			{/each}

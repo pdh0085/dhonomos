@@ -12,6 +12,8 @@ pub struct Overview {
     pub active: i64,
     /// Active devices with contact in last (15 min, 1 h, 1 day).
     pub online: (i64, i64, i64),
+    /// Active devices by contact state (ADR-117).
+    pub contact: ContactCounts,
     /// Devices by protocol, all statuses.
     pub by_protocol: Vec<(String, i64)>,
     pub by_status: Vec<(String, i64)>,
@@ -25,20 +27,45 @@ pub struct Overview {
     pub versions: Vec<(String, i64)>,
 }
 
+/// Active devices by last contact vs. the overdue threshold (ADR-117).
+/// Connected devices count by their last contact; live sessions are not in the DB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContactCounts {
+    /// Last contact within the threshold.
+    pub on_time: i64,
+    /// Last contact `<=` now - threshold.
+    pub overdue: i64,
+    /// No contact yet.
+    pub never: i64,
+}
+
+/// Bound of the overdue threshold: 100 years -> interval math stays in range.
+const MAX_OVERDUE_MINUTES: i64 = 100 * 366 * 24 * 60;
+
 impl Store {
-    /// Overview of tenant devices in `scope` (`None` = all).
-    pub async fn overview(&self, tenant_id: Uuid, scope: Option<&DeviceScope>) -> Result<Overview> {
+    /// Overview of tenant devices in `scope` (`None` = all); `overdue_minutes` = contact
+    /// threshold of [`ContactCounts`], clamped to 1 min .. 100 years.
+    pub async fn overview(
+        &self,
+        tenant_id: Uuid,
+        scope: Option<&DeviceScope>,
+        overdue_minutes: i64,
+    ) -> Result<Overview> {
         let sp = scope_param(scope);
         let fleet = sqlx::query!(
             r#"
             SELECT count(*) AS "active!",
                    count(*) FILTER (WHERE last_contact_at > now() - interval '15 minutes') AS "m15!",
                    count(*) FILTER (WHERE last_contact_at > now() - interval '1 hour') AS "h1!",
-                   count(*) FILTER (WHERE last_contact_at > now() - interval '1 day') AS "d1!"
+                   count(*) FILTER (WHERE last_contact_at > now() - interval '1 day') AS "d1!",
+                   count(*) FILTER (WHERE last_contact_at IS NULL) AS "never!",
+                   count(*) FILTER (WHERE last_contact_at <= now() - $3::bigint * interval '1 minute')
+                       AS "overdue!"
             FROM devices d WHERE tenant_id = $1 AND status = 'active' AND device_in_scope(d, $2)
             "#,
             tenant_id,
-            sp.clone()
+            sp.clone(),
+            overdue_minutes.clamp(1, MAX_OVERDUE_MINUTES)
         )
         .fetch_one(&self.pool)
         .await?;
@@ -129,6 +156,11 @@ impl Store {
         Ok(Overview {
             active: fleet.active,
             online: (fleet.m15, fleet.h1, fleet.d1),
+            contact: ContactCounts {
+                on_time: fleet.active - fleet.never - fleet.overdue,
+                overdue: fleet.overdue,
+                never: fleet.never,
+            },
             by_protocol,
             by_status,
             sessions_per_minute,

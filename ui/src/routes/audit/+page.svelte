@@ -2,6 +2,9 @@
 	import { api, ago, type AuditEntry } from '$lib/api';
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import { m } from '$lib/messages';
+	import { can } from '$lib/roles';
+	import { session } from '$lib/session.svelte';
+	import { formatTime, formatTimeFull } from '$lib/time';
 
 	let entries = $state<AuditEntry[] | null>(null);
 	let error = $state<unknown>(null);
@@ -12,7 +15,10 @@
 	let more = $state(false);
 	const PAGE = 100;
 
-	const filters = () => ({ actor, action, target });
+	// Below admin: server gives own records only + ignores `?actor=` (ADR-117) -> no Actor field.
+	const ownOnly = $derived(!!session.me && !can('admin'));
+
+	const filters = () => ({ actor: ownOnly ? '' : actor, action, target });
 
 	async function load() {
 		error = null;
@@ -41,6 +47,7 @@
 </script>
 
 <h1 class="text-xl font-semibold">{m.audit.title}</h1>
+{#if ownOnly}<p class="mt-1 text-sm text-slate-600">{m.audit.ownOnly}</p>{/if}
 <form
 	onsubmit={(e) => {
 		e.preventDefault();
@@ -48,11 +55,13 @@
 	}}
 	class="mt-3 flex flex-wrap items-end gap-2 text-sm"
 >
-	<input
-		bind:value={actor}
-		placeholder={m.audit.filterActor}
-		class="w-full rounded border-slate-300 text-sm md:w-48"
-	/>
+	{#if !ownOnly}
+		<input
+			bind:value={actor}
+			placeholder={m.audit.filterActor}
+			class="w-full rounded border-slate-300 text-sm md:w-48"
+		/>
+	{/if}
 	<input
 		bind:value={action}
 		placeholder={m.audit.filterAction}
@@ -90,8 +99,11 @@
 			<tbody>
 				{#each entries as a (a.id)}
 					<tr class="border-t border-slate-100 align-top">
-						<td class="px-3 py-2 text-slate-500" data-label={m.audit.when} title={a.occurred_at}
-							>{ago(a.occurred_at)}</td
+						<td
+							class="px-3 py-2 text-slate-500 md:whitespace-nowrap"
+							data-label={m.audit.when}
+							title="{formatTimeFull(a.occurred_at)} · {ago(a.occurred_at)}"
+							>{formatTime(a.occurred_at)}</td
 						>
 						<td class="px-3 py-2" data-label={m.audit.actor}>{a.actor}</td>
 						<td class="px-3 py-2 font-mono" data-label={m.audit.action}>{a.action}</td>

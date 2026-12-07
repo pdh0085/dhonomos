@@ -23,6 +23,15 @@ async fn setup_with_shutdown(
     token: Option<&str>,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> (ContainerAsync<Postgres>, Store, Router, Uuid) {
+    setup_with(token, shutdown, |_| {}).await
+}
+
+/// [`setup_with_shutdown`] + `edit` on the config before the router is built.
+async fn setup_with(
+    token: Option<&str>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    edit: impl FnOnce(&mut ApiConfig),
+) -> (ContainerAsync<Postgres>, Store, Router, Uuid) {
     let c = Postgres::default()
         .with_tag("17-alpine")
         .start()
@@ -64,45 +73,49 @@ async fn setup_with_shutdown(
         )
         .await
         .unwrap();
-    let app = router(
-        store.clone(),
-        ApiConfig {
-            bearer_token: token.map(Into::into),
-            tenant_id: DEFAULT_TENANT,
-            waker: Some(
-                dhonomos_core::Waker::new(store.clone(), None, std::time::Duration::from_secs(1))
-                    .with_address_policy(dhonomos_core::AddressPolicy::permit_all()),
-            ),
-            usp: None,
-            metrics: Some(
-                metrics_exporter_prometheus::PrometheusBuilder::new()
-                    .build_recorder()
-                    .handle(),
-            ),
-            metrics_ingest: None,
-            files: None,
-            secrets: None,
-            broker: None,
-            ca: None,
-            presets: Default::default(),
-            presets_in_db: false,
-            alarm_rules: Default::default(),
-            alarm_rules_file: None,
-            secure_cookies: false,
-            session_hours: 0.into(),
-            session_idle_minutes: 0.into(),
-            trusted_proxies: Vec::new(),
-            public_url: None,
-            rate_limit: 0.into(),
-            oidc: None,
-            totp: Default::default(),
-            xmpp: None,
-            wireguard: Default::default(),
-            shutdown,
-            server_settings: Default::default(),
-            settings_hooks: Default::default(),
-        },
-    );
+    let mut config = ApiConfig {
+        bearer_token: token.map(Into::into),
+        tenant_id: DEFAULT_TENANT,
+        waker: Some(
+            dhonomos_core::Waker::new(store.clone(), None, std::time::Duration::from_secs(1))
+                .with_address_policy(dhonomos_core::AddressPolicy::permit_all()),
+        ),
+        usp: None,
+        metrics: Some(
+            metrics_exporter_prometheus::PrometheusBuilder::new()
+                .build_recorder()
+                .handle(),
+        ),
+        metrics_ingest: None,
+        files: None,
+        secrets: None,
+        broker: None,
+        emqx_auth_secret: None,
+        ca: None,
+        presets: Default::default(),
+        presets_in_db: false,
+        alarm_rules: Default::default(),
+        alarm_rules_file: None,
+        secure_cookies: false,
+        session_hours: 0.into(),
+        session_idle_minutes: 0.into(),
+        device_overdue_minutes: 0.into(),
+        viewer_mask_addresses: false.into(),
+        viewer_masked_attributes: Vec::new().into(),
+        trusted_proxies: Vec::new(),
+        public_url: None,
+        rate_limit: 0.into(),
+        oidc: None,
+        totp: Default::default(),
+        xmpp: None,
+        wireguard: Default::default(),
+        shutdown,
+        server_settings: Default::default(),
+        settings_hooks: Default::default(),
+        job_four_eyes: false,
+    };
+    edit(&mut config);
+    let app = router(store.clone(), config);
     (c, store, app, id)
 }
 
@@ -884,6 +897,219 @@ async fn csv_exports() {
     assert!(audit.iter().any(|a| a.action == "export.devices"));
 }
 
+/// Viewer masking (ADR-117): viewer -> IP host part masked (device, events, parameters,
+/// task result, CSV) + listed attributes hidden. Operator -> all in full.
+/// Address switch off -> addresses in full, listed attributes still hidden.
+#[tokio::test]
+async fn viewer_sees_masked_addresses() {
+    let mut switch = None;
+    let (_c, store, app, id) = setup_with(Some("admin-token"), None, |cfg| {
+        cfg.viewer_mask_addresses = true.into();
+        cfg.viewer_masked_attributes = vec!["subscriber".to_owned()].into();
+        switch = Some(cfg.viewer_mask_addresses.clone());
+    })
+    .await;
+    let switch = switch.unwrap();
+    let admin = "admin-token";
+    // Inform from a public address with a CR URL on it.
+    store
+        .upsert_cwmp_device(
+            DEFAULT_TENANT,
+            &CwmpIdentity {
+                oui: "001122".into(),
+                product_class: "Box".into(),
+                serial_number: "SN1".into(),
+            },
+            &InformUpdate {
+                connection_request_url: Some("http://203.0.113.5:7547/cr".into()),
+                remote_addr: Some("203.0.113.5".parse().unwrap()),
+                ..InformUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .record_event(
+            DEFAULT_TENANT,
+            Some(id),
+            "inform",
+            &json!({ "events": ["2 PERIODIC"], "remote": "203.0.113.5:30005" }),
+        )
+        .await
+        .unwrap();
+    let wan = "Device.IP.Interface.1.IPv4Address.1.IPAddress";
+    let lan = "Device.IP.Interface.2.IPv4Address.1.IPAddress";
+    store
+        .upsert_params(
+            id,
+            &[
+                ParamUpdate {
+                    path: wan.into(),
+                    value: Some("203.0.113.5".into()),
+                    xsd_type: Some("string".into()),
+                    writable: Some(false),
+                },
+                ParamUpdate {
+                    path: lan.into(),
+                    value: Some("192.168.1.1".into()),
+                    xsd_type: Some("string".into()),
+                    writable: Some(false),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/v1/devices/{id}"),
+        Some(json!({ "attributes": { "subscriber": "S-1001", "line": "OLT3/1/7" } })),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, t) = call(
+        &app,
+        "POST",
+        &format!("/api/v1/devices/{id}/tasks"),
+        Some(
+            json!({ "kind": "get_parameter_values", "payload": { "names": [wan] },
+                     "connection_request": false }),
+        ),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{t}");
+    let task = store.next_task(id).await.unwrap().unwrap();
+    store
+        .complete_task(
+            id,
+            task.id,
+            Ok(json!({ "values": [{ "path": wan, "value": "203.0.113.5" },
+                                  { "path": lan, "value": "192.168.1.1" }] })),
+        )
+        .await
+        .unwrap();
+    let viewer = api_key(&app, admin, "viewer", None).await;
+    let operator = api_key(&app, admin, "operator", None).await;
+
+    // (last_remote_addr, CR URL, event remote, WAN param, task WAN value, subscriber, CSV)
+    let seen = |secret: String| {
+        let (app, task_id) = (app.clone(), task.id);
+        async move {
+            let key = Some(secret.as_str());
+            let (_, list) = call(&app, "GET", "/api/v1/devices", None, key).await;
+            let (_, d) = call(&app, "GET", &format!("/api/v1/devices/{id}"), None, key).await;
+            assert_eq!(list["items"][0], d, "list and device agree");
+            let (_, ev) = call(
+                &app,
+                "GET",
+                &format!("/api/v1/devices/{id}/events"),
+                None,
+                key,
+            )
+            .await;
+            let remote = ev["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["kind"] == "inform")
+                .unwrap()["detail"]["remote"]
+                .clone();
+            let (_, ps) = call(
+                &app,
+                "GET",
+                &format!("/api/v1/devices/{id}/parameters?prefix=Device.IP."),
+                None,
+                key,
+            )
+            .await;
+            let param = |path: &str| {
+                ps["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["path"] == path)
+                    .unwrap()["value"]
+                    .clone()
+            };
+            assert_eq!(param(lan), "192.168.1.1", "private address never masked");
+            let (_, t) = call(&app, "GET", &format!("/api/v1/tasks/{task_id}"), None, key).await;
+            let (_, ts) = call(
+                &app,
+                "GET",
+                &format!("/api/v1/devices/{id}/tasks"),
+                None,
+                key,
+            )
+            .await;
+            assert_eq!(ts["items"][0]["result"], t["result"]);
+            assert_eq!(t["result"]["values"][1]["value"], "192.168.1.1");
+            let (s, _, csv) = call_raw(
+                &app,
+                "GET",
+                "/api/v1/devices/export.csv",
+                Value::Null,
+                &secret,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            (
+                d["last_remote_addr"].clone(),
+                d["connection_request_url"].clone(),
+                remote,
+                param(wan),
+                t["result"]["values"][0]["value"].clone(),
+                d["attributes"].clone(),
+                String::from_utf8(csv).unwrap(),
+            )
+        }
+    };
+
+    let (addr, cr, remote, param, result, attrs, csv) = seen(viewer.clone()).await;
+    assert_eq!(addr, "203.0.113.*");
+    assert_eq!(cr, "http://203.0.113.*:7547/cr");
+    assert_eq!(remote, "203.0.113.*:30005");
+    assert_eq!(param, "203.0.113.*");
+    assert_eq!(result, "203.0.113.*");
+    assert_eq!(
+        attrs,
+        json!({ "subscriber": "********", "line": "OLT3/1/7" })
+    );
+    assert!(csv.contains(",203.0.113.*,"), "{csv}");
+    assert!(csv.contains("********") && !csv.contains("S-1001"), "{csv}");
+    assert!(!csv.contains("203.0.113.5"), "{csv}");
+
+    let (addr, cr, remote, param, result, attrs, csv) = seen(operator).await;
+    assert_eq!(addr, "203.0.113.5");
+    assert_eq!(cr, "http://203.0.113.5:7547/cr");
+    assert_eq!(remote, "203.0.113.5:30005");
+    assert_eq!(param, "203.0.113.5");
+    assert_eq!(result, "203.0.113.5");
+    assert_eq!(attrs, json!({ "subscriber": "S-1001", "line": "OLT3/1/7" }));
+    assert!(
+        csv.contains(",203.0.113.5,") && csv.contains("S-1001"),
+        "{csv}"
+    );
+
+    // Address switch off at runtime -> addresses in full, attribute still hidden.
+    switch.replace(false);
+    let (addr, cr, remote, param, result, attrs, csv) = seen(viewer).await;
+    assert_eq!(addr, "203.0.113.5");
+    assert_eq!(cr, "http://203.0.113.5:7547/cr");
+    assert_eq!(remote, "203.0.113.5:30005");
+    assert_eq!(param, "203.0.113.5");
+    assert_eq!(result, "203.0.113.5");
+    assert_eq!(
+        attrs,
+        json!({ "subscriber": "********", "line": "OLT3/1/7" })
+    );
+    assert!(
+        csv.contains(",203.0.113.5,") && !csv.contains("S-1001"),
+        "{csv}"
+    );
+}
+
 /// `GET /devices/facets`: values for the device list filters (OUI, product class, model).
 /// Each ignores its own filter; caller scope applies. Also: matching list filters.
 #[tokio::test]
@@ -1131,6 +1357,7 @@ async fn files_upload_and_signed_download() {
             files: Some(files.clone()),
             secrets: None,
             broker: None,
+            emqx_auth_secret: None,
             ca: None,
             presets: Default::default(),
             presets_in_db: false,
@@ -1139,6 +1366,9 @@ async fn files_upload_and_signed_download() {
             secure_cookies: false,
             session_hours: 0.into(),
             session_idle_minutes: 0.into(),
+            device_overdue_minutes: 0.into(),
+            viewer_mask_addresses: false.into(),
+            viewer_masked_attributes: Vec::new().into(),
             trusted_proxies: Vec::new(),
             public_url: None,
             rate_limit: 0.into(),
@@ -1149,6 +1379,7 @@ async fn files_upload_and_signed_download() {
             shutdown: None,
             server_settings: Default::default(),
             settings_hooks: Default::default(),
+            job_four_eyes: false,
         },
     );
     let put = |uri: &str, body: Vec<u8>| {
@@ -1358,6 +1589,368 @@ async fn v_id(app: &Router) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+/// Invented values (EMQX HTTP auth tests).
+const EMQX_SECRET: &str = "emqx-test-secret-0123456789abcdefghij";
+const EMQX_CTL_USER: &str = "controller";
+const EMQX_CTL_PASS: &str = "ctl-pass-invented-42";
+const EMQX_EID: &str = "os::012345-AABBCCDDEEFF";
+
+/// API in EMQX mode over the store of [`setup`].
+fn emqx_app(store: &Store) -> Router {
+    let broker = dhonomos_core::BrokerAccess::external(
+        secret_box(),
+        "usp/controller",
+        "usp/agent/",
+        Some((EMQX_CTL_USER.into(), EMQX_CTL_PASS.into())),
+    );
+    router(
+        store.clone(),
+        ApiConfig {
+            tenant_id: DEFAULT_TENANT,
+            secrets: Some(secret_box()),
+            broker: Some(broker),
+            emqx_auth_secret: Some(EMQX_SECRET.into()),
+            ..ApiConfig::default()
+        },
+    )
+}
+
+/// POST as EMQX would, from `ip`; `secret` in the broker secret header.
+async fn emqx_call(
+    app: &Router,
+    path: &str,
+    secret: Option<&str>,
+    body: &str,
+    ip: &str,
+) -> (StatusCode, Value) {
+    let addr = std::net::SocketAddr::new(ip.parse().unwrap(), 4000);
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/v1/mqtt/emqx/{path}"))
+        .header("content-type", "application/json")
+        .extension(axum::extract::ConnectInfo(addr));
+    if let Some(s) = secret {
+        req = req.header("x-dhonomos-broker-secret", s);
+    }
+    let resp = app
+        .clone()
+        .oneshot(req.body(Body::from(body.to_owned())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn emqx_authn(app: &Router, user: &str, password: &str) -> Value {
+    let body = json!({ "username": user, "password": password, "clientid": "c1" });
+    let (s, v) = emqx_call(
+        app,
+        "authn",
+        Some(EMQX_SECRET),
+        &body.to_string(),
+        "10.0.0.1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v
+}
+
+async fn emqx_authz(app: &Router, user: &str, topic: &str, action: &str) -> String {
+    let body = json!({ "username": user, "topic": topic, "action": action, "clientid": "c1" });
+    let (s, v) = emqx_call(
+        app,
+        "authz",
+        Some(EMQX_SECRET),
+        &body.to_string(),
+        "10.0.0.1",
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["result"].as_str().unwrap().to_owned()
+}
+
+/// Pre-register the Agent + issue its broker account -> (device id, password).
+async fn emqx_agent(app: &Router, eid: &str) -> (String, String) {
+    let (s, v) = call(
+        app,
+        "POST",
+        "/api/v1/devices",
+        Some(json!({ "endpoint_id": eid })),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_owned();
+    let uri = format!("/api/v1/devices/{id}/mqtt-credentials");
+    let (s, v) = call(app, "POST", &uri, None, None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["username"], eid);
+    (id, v["password"].as_str().unwrap().to_owned())
+}
+
+/// Mode off -> 404 (even with the right secret); wrong/missing secret -> 401, counted per
+/// address -> 429; right secret never limited.
+#[tokio::test]
+async fn emqx_secret_and_mode() {
+    let (_c, store, app, _) = setup(None).await;
+    let body = json!({ "username": "u", "password": "p" }).to_string();
+    // `setup`: no broker, no secret.
+    for path in ["authn", "authz"] {
+        let (s, v) = emqx_call(&app, path, Some(EMQX_SECRET), &body, "10.0.0.1").await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        assert_eq!(v["error"], "EMQX authentication is not enabled");
+    }
+    // Secret without a broker -> still off.
+    let half = router(
+        store.clone(),
+        ApiConfig {
+            tenant_id: DEFAULT_TENANT,
+            emqx_auth_secret: Some(EMQX_SECRET.into()),
+            ..ApiConfig::default()
+        },
+    );
+    let (s, _) = emqx_call(&half, "authn", Some(EMQX_SECRET), &body, "10.0.0.1").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let app = emqx_app(&store);
+    for path in ["authn", "authz"] {
+        for secret in [None, Some(""), Some("wrong"), Some(&EMQX_SECRET[1..])] {
+            let (s, v) = emqx_call(&app, path, secret, &body, "10.0.0.2").await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{path} {secret:?}: {v}");
+            assert_eq!(v["error"], "invalid broker secret");
+        }
+    }
+    // Operator credentials do not stand in for the secret.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/v1/mqtt/emqx/authn",
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Guessing from one address -> 429; other address + right secret unaffected.
+    let mut limited = false;
+    for _ in 0..60 {
+        let (s, _) = emqx_call(&app, "authn", Some("guess"), &body, "10.0.0.3").await;
+        if s == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    assert!(limited, "wrong secrets must be rate limited");
+    for _ in 0..60 {
+        let (s, v) = emqx_call(&app, "authn", Some(EMQX_SECRET), &body, "10.0.0.4").await;
+        assert_eq!(s, StatusCode::OK, "right secret must not be limited: {v}");
+    }
+}
+
+#[tokio::test]
+async fn emqx_authn_decisions() {
+    let (_c, store, _, _) = setup(None).await;
+    let app = emqx_app(&store);
+    let (id, password) = emqx_agent(&app, EMQX_EID).await;
+
+    // Issued account.
+    let v = emqx_authn(&app, EMQX_EID, &password).await;
+    assert_eq!(v, json!({ "result": "allow", "is_superuser": false }));
+    // Wrong password.
+    let v = emqx_authn(&app, EMQX_EID, "not-the-password").await;
+    assert_eq!(v, json!({ "result": "deny", "is_superuser": false }));
+    // Unknown username -> other EMQX source may know it.
+    let v = emqx_authn(&app, "os::999999-000000000000", "x").await;
+    assert_eq!(v["result"], "ignore");
+    // Controller.
+    assert_eq!(
+        emqx_authn(&app, EMQX_CTL_USER, EMQX_CTL_PASS).await["result"],
+        "allow"
+    );
+    assert_eq!(
+        emqx_authn(&app, EMQX_CTL_USER, "wrong").await["result"],
+        "deny"
+    );
+
+    // Malformed bodies fail closed (200 deny, not 4xx = ignore).
+    for body in [
+        json!({ "username": EMQX_EID }).to_string(),
+        json!({ "password": password }).to_string(),
+        json!({ "username": 1, "password": password }).to_string(),
+        "not json".to_owned(),
+        String::new(),
+    ] {
+        let (s, v) = emqx_call(&app, "authn", Some(EMQX_SECRET), &body, "10.0.0.1").await;
+        assert_eq!(
+            (s, v["result"].as_str()),
+            (StatusCode::OK, Some("deny")),
+            "{body}"
+        );
+    }
+    // Over 8 KiB -> 200 deny (413 = EMQX ignore = fail open), even with the right password.
+    let big =
+        json!({ "username": EMQX_EID, "password": password, "pad": "x".repeat(9000) }).to_string();
+    let (s, v) = emqx_call(&app, "authn", Some(EMQX_SECRET), &big, "10.0.0.1").await;
+    assert_eq!(
+        (s, v),
+        (
+            StatusCode::OK,
+            json!({ "result": "deny", "is_superuser": false })
+        )
+    );
+
+    // Quarantined -> deny with the right password.
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/v1/devices/{id}"),
+        Some(json!({ "status": "quarantined" })),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        emqx_authn(&app, EMQX_EID, &password).await["result"],
+        "deny"
+    );
+
+    // Revoked account -> deny.
+    let other = "os::012345-000000000001";
+    let (oid, opass) = emqx_agent(&app, other).await;
+    assert_eq!(emqx_authn(&app, other, &opass).await["result"], "allow");
+    let (s, _) = call(
+        &app,
+        "DELETE",
+        &format!("/api/v1/devices/{oid}/mqtt-credentials"),
+        None,
+        None,
+    )
+    .await;
+    assert!(s.is_success(), "{s}");
+    assert_eq!(emqx_authn(&app, other, &opass).await["result"], "deny");
+}
+
+#[tokio::test]
+async fn emqx_authz_decisions() {
+    let (_c, store, _, _) = setup(None).await;
+    let app = emqx_app(&store);
+    let (id, _) = emqx_agent(&app, EMQX_EID).await;
+    let other = "os::012345-000000000002";
+    emqx_agent(&app, other).await;
+
+    let own_pub = format!("usp/controller/{EMQX_EID}");
+    let own_sub = format!("usp/agent/{EMQX_EID}");
+    // Agent: own topics.
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, &own_pub, "publish").await,
+        "allow"
+    );
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, &own_sub, "subscribe").await,
+        "allow"
+    );
+    // Agent: other Agent's topics.
+    let (other_pub, other_sub) = (
+        format!("usp/controller/{other}"),
+        format!("usp/agent/{other}"),
+    );
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, &other_pub, "publish").await,
+        "deny"
+    );
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, &other_sub, "subscribe").await,
+        "deny"
+    );
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, "usp/agent/#", "subscribe").await,
+        "deny"
+    );
+    // Controller.
+    assert_eq!(
+        emqx_authz(&app, EMQX_CTL_USER, "usp/controller/#", "subscribe").await,
+        "allow"
+    );
+    assert_eq!(
+        emqx_authz(&app, EMQX_CTL_USER, &own_sub, "publish").await,
+        "allow"
+    );
+    assert_eq!(
+        emqx_authz(&app, EMQX_CTL_USER, "usp/agent/#", "subscribe").await,
+        "deny"
+    );
+    // Unknown username.
+    assert_eq!(
+        emqx_authz(&app, "os::999999-000000000000", &own_sub, "subscribe").await,
+        "ignore"
+    );
+    // Bad action / malformed body -> deny.
+    assert_eq!(emqx_authz(&app, EMQX_EID, &own_pub, "all").await, "deny");
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, &own_pub, "Publish").await,
+        "deny"
+    );
+    for body in [
+        json!({ "username": EMQX_EID, "topic": own_pub }).to_string(),
+        json!({ "username": EMQX_EID, "action": "publish" }).to_string(),
+        "[]".to_owned(),
+    ] {
+        let (s, v) = emqx_call(&app, "authz", Some(EMQX_SECRET), &body, "10.0.0.1").await;
+        assert_eq!(
+            (s, v["result"].as_str()),
+            (StatusCode::OK, Some("deny")),
+            "{body}"
+        );
+    }
+
+    // Padded past 8 KiB -> 200 deny, though the topic rule would allow it.
+    let padded = format!("{own_pub}/{}", "x".repeat(9000));
+    let body = json!({ "username": EMQX_EID, "topic": padded, "action": "publish" }).to_string();
+    let (s, v) = emqx_call(&app, "authz", Some(EMQX_SECRET), &body, "10.0.0.1").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({ "result": "deny" })));
+
+    // Quarantined -> own topics denied.
+    let (s, _) = call(
+        &app,
+        "PATCH",
+        &format!("/api/v1/devices/{id}"),
+        Some(json!({ "status": "quarantined" })),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        emqx_authz(&app, EMQX_EID, &own_pub, "publish").await,
+        "deny"
+    );
+}
+
+#[tokio::test]
+async fn emqx_routes_are_in_the_openapi_document() {
+    let (_c, _store, app, _) = setup(None).await;
+    let (_, doc) = call(&app, "GET", "/api/v1/openapi.json", None, None).await;
+    for path in ["/api/v1/mqtt/emqx/authn", "/api/v1/mqtt/emqx/authz"] {
+        let op = &doc["paths"][path]["post"];
+        assert!(op.is_object(), "{path}");
+        assert_eq!(op["tags"], json!(["mqtt-broker-auth"]));
+        assert_eq!(op["security"], json!([{ "broker_secret": [] }]));
+        assert!(!op["description"].as_str().unwrap().contains("role"));
+        assert!(op["responses"]["401"].is_object());
+        assert!(op["responses"]["429"].is_object());
+        // DB error -> 200 deny, never 503 (= EMQX ignore).
+        assert!(op["responses"]["503"].is_null(), "{path}");
+    }
+    let scheme = &doc["components"]["securitySchemes"]["broker_secret"];
+    assert_eq!(scheme["in"], "header");
+    assert_eq!(scheme["name"], "X-Dhonomos-Broker-Secret");
+    assert!(doc["components"]["schemas"]["AuthnAnswer"].is_object());
 }
 
 #[tokio::test]
@@ -1807,6 +2400,7 @@ async fn credentials_and_encrypted_task_secrets() {
             files: None,
             secrets: Some(secrets.clone()),
             broker: None,
+            emqx_auth_secret: None,
             ca: None,
             presets: Default::default(),
             presets_in_db: false,
@@ -1815,6 +2409,9 @@ async fn credentials_and_encrypted_task_secrets() {
             secure_cookies: false,
             session_hours: 0.into(),
             session_idle_minutes: 0.into(),
+            device_overdue_minutes: 0.into(),
+            viewer_mask_addresses: false.into(),
+            viewer_masked_attributes: Vec::new().into(),
             trusted_proxies: Vec::new(),
             public_url: None,
             rate_limit: 0.into(),
@@ -1825,6 +2422,7 @@ async fn credentials_and_encrypted_task_secrets() {
             shutdown: None,
             server_settings: Default::default(),
             settings_hooks: Default::default(),
+            job_four_eyes: false,
         },
     );
     let (s, _) = call(&app, "PUT", &uri, Some(body), None).await;
@@ -4294,6 +4892,249 @@ async fn certificates_are_revoked_by_fingerprint() {
     );
 }
 
+/// `--job-four-eyes` (ADR-116): off -> creator alone; on -> device-changing job started and
+/// approved by someone else; read-only kinds unaffected.
+#[tokio::test]
+async fn four_eyes_jobs() {
+    let admin = "four-eyes-admin-token";
+    let (_c, store, off, _) = setup(Some(admin)).await;
+    let on = router(
+        store.clone(),
+        ApiConfig {
+            bearer_token: Some(admin.into()),
+            tenant_id: DEFAULT_TENANT,
+            job_four_eyes: true,
+            ..ApiConfig::default()
+        },
+    );
+    // Two operators -> actors `key:alice`, `key:bob`.
+    let mut keys = Vec::new();
+    for name in ["alice", "bob"] {
+        let (s, k) = call(
+            &off,
+            "POST",
+            "/api/v1/api-keys",
+            Some(json!({ "name": name, "role": "operator" })),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{k}");
+        keys.push(k["key"].as_str().unwrap().to_owned());
+    }
+    let (alice, bob) = (Some(keys[0].as_str()), Some(keys[1].as_str()));
+    let reboot = |start: bool| {
+        json!({ "name": "reboot all", "target": { "oui": "001122" }, "task": { "kind": "reboot" },
+                "policy": { "stages": [50, 100] }, "start": start })
+    };
+    let job_count = |app: Router| async move {
+        let (s, v) = call(&app, "GET", "/api/v1/jobs", None, Some(admin)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["items"].as_array().unwrap().len()
+    };
+    let ctl = |job: &str, action: &str| format!("/api/v1/jobs/{job}/{action}");
+
+    // Off: creator creates + starts at once, pauses, approves alone.
+    let (s, v) = call(&off, "POST", "/api/v1/jobs", Some(reboot(true)), alice).await;
+    assert_eq!(
+        (s, v["state"].as_str()),
+        (StatusCode::CREATED, Some("running")),
+        "{v}"
+    );
+    assert_eq!(v["created_by"], "key:alice");
+    let job = v["id"].as_str().unwrap().to_owned();
+    let (s, _) = call(&off, "POST", &ctl(&job, "pause"), None, alice).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&off, "POST", &ctl(&job, "approve"), None, alice).await;
+    assert_eq!((s, v["stage"].as_i64()), (StatusCode::OK, Some(1)), "{v}");
+
+    // On: create + start refused, nothing stored.
+    let before = job_count(on.clone()).await;
+    let (s, v) = call(&on, "POST", "/api/v1/jobs", Some(reboot(true)), alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(
+        v["error"],
+        "four-eyes is on: save the job as a draft; another person must start it"
+    );
+    assert_eq!(
+        job_count(on.clone()).await,
+        before,
+        "a refused create stores nothing"
+    );
+
+    // Draft: creator cannot start, another operator can.
+    let (s, v) = call(&on, "POST", "/api/v1/jobs", Some(reboot(false)), alice).await;
+    assert_eq!(
+        (s, v["state"].as_str()),
+        (StatusCode::CREATED, Some("draft")),
+        "{v}"
+    );
+    let job = v["id"].as_str().unwrap().to_owned();
+    let (s, v) = call(&on, "POST", &ctl(&job, "start"), None, alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(
+        v["error"],
+        "four-eyes is on: key:alice created this job; another person must start it"
+    );
+    let (s, v) = call(&on, "POST", &ctl(&job, "start"), None, bob).await;
+    assert_eq!(
+        (s, v["state"].as_str()),
+        (StatusCode::OK, Some("running")),
+        "{v}"
+    );
+
+    // Pause = anyone; approve: creator refused, other allowed.
+    let (s, _) = call(&on, "POST", &ctl(&job, "pause"), None, alice).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&on, "POST", &ctl(&job, "approve"), None, alice).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(
+        v["error"],
+        "four-eyes is on: key:alice created this job; another person must approve it"
+    );
+    let (s, v) = call(&on, "POST", &ctl(&job, "approve"), None, bob).await;
+    assert_eq!(
+        (s, v["state"].as_str(), v["stage"].as_i64()),
+        (StatusCode::OK, Some("running"), Some(1)),
+        "{v}"
+    );
+    // Cancel unchanged.
+    let (s, _) = call(&on, "POST", &ctl(&job, "cancel"), None, alice).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Read-only kind: creator creates + starts at once, approves alone.
+    let read = json!({ "name": "read uptime", "target": { "oui": "001122" },
+        "task": { "kind": "get_parameter_values",
+                  "payload": { "names": ["Device.DeviceInfo.UpTime"] } },
+        "policy": { "stages": [50, 100] }, "start": true });
+    let (s, v) = call(&on, "POST", "/api/v1/jobs", Some(read), alice).await;
+    assert_eq!(
+        (s, v["state"].as_str()),
+        (StatusCode::CREATED, Some("running")),
+        "{v}"
+    );
+    let job = v["id"].as_str().unwrap().to_owned();
+    let (s, _) = call(&on, "POST", &ctl(&job, "pause"), None, alice).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = call(&on, "POST", &ctl(&job, "approve"), None, alice).await;
+    assert_eq!((s, v["stage"].as_i64()), (StatusCode::OK, Some(1)), "{v}");
+}
+
+/// Change record (ADR-116 phase 2): `approval_required` in job JSON, `job.create` audit with
+/// redacted payload + policy, pause/cancel reasons name the person.
+#[tokio::test]
+async fn job_record() {
+    let admin = "job-record-admin-token";
+    let (_c, store, off, _) = setup(Some(admin)).await;
+    let on = router(
+        store.clone(),
+        ApiConfig {
+            bearer_token: Some(admin.into()),
+            tenant_id: DEFAULT_TENANT,
+            secrets: Some(secret_box()),
+            job_four_eyes: true,
+            ..ApiConfig::default()
+        },
+    );
+    let mut keys = Vec::new();
+    for name in ["alice", "bob"] {
+        let (s, k) = call(
+            &off,
+            "POST",
+            "/api/v1/api-keys",
+            Some(json!({ "name": name, "role": "operator" })),
+            Some(admin),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{k}");
+        keys.push(k["key"].as_str().unwrap().to_owned());
+    }
+    let (alice, bob) = (Some(keys[0].as_str()), Some(keys[1].as_str()));
+    let ctl = |job: &str, action: &str| format!("/api/v1/jobs/{job}/{action}");
+    let reboot = json!({ "name": "reboot all", "target": { "oui": "001122" },
+        "task": { "kind": "reboot" }, "policy": { "stages": [50, 100] }, "start": false });
+    let read = json!({ "name": "read uptime", "target": { "oui": "001122" },
+        "task": { "kind": "get_parameter_values",
+                  "payload": { "names": ["Device.DeviceInfo.UpTime"] } },
+        "start": false });
+
+    // Option off -> never required, whatever the kind.
+    let (s, v) = call(&off, "POST", "/api/v1/jobs", Some(reboot.clone()), alice).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["approval_required"], false, "{v}");
+    let off_job = v["id"].as_str().unwrap().to_owned();
+    let (_, v) = call(&off, "GET", &format!("/api/v1/jobs/{off_job}"), None, alice).await;
+    assert_eq!(v["approval_required"], false, "{v}");
+
+    // On: read-only kind -> false; reboot -> true in create, list and detail.
+    let (s, v) = call(&on, "POST", "/api/v1/jobs", Some(read), alice).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["approval_required"], false, "{v}");
+    let (s, v) = call(&on, "POST", "/api/v1/jobs", Some(reboot), alice).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["approval_required"], true, "{v}");
+    let job = v["id"].as_str().unwrap().to_owned();
+    let (_, v) = call(&on, "GET", &format!("/api/v1/jobs/{job}"), None, bob).await;
+    assert_eq!(v["approval_required"], true, "{v}");
+    let (_, list) = call(&on, "GET", "/api/v1/jobs", None, bob).await;
+    let listed = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == job.as_str())
+        .unwrap();
+    assert_eq!(listed["approval_required"], true, "{listed}");
+
+    // Pause / cancel reasons name the actor.
+    let (s, v) = call(&on, "POST", &ctl(&job, "start"), None, bob).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&on, "POST", &ctl(&job, "pause"), None, alice).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (StatusCode::OK, Some("paused by key:alice")),
+        "{v}"
+    );
+    let (s, v) = call(&on, "POST", &ctl(&job, "cancel"), None, bob).await;
+    assert_eq!(
+        (s, v["reason"].as_str()),
+        (StatusCode::OK, Some("cancelled by key:bob")),
+        "{v}"
+    );
+
+    // job.create audit: payload with the secret masked (no plain, no `enc:`) + policy.
+    let secret = json!({ "name": "fw", "target": { "oui": "001122" }, "start": false,
+        "task": { "kind": "download",
+                  "payload": { "url": "http://f/x.bin", "username": "u", "password": "rec0rd-pw" } },
+        "policy": { "stages": [25, 100], "max_in_flight": 7 } });
+    let (s, v) = call(&on, "POST", "/api/v1/jobs", Some(secret), alice).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let secret_job = v["id"].as_str().unwrap().to_owned();
+    let (_, audit) = call(
+        &on,
+        "GET",
+        "/api/v1/audit?action=job.create",
+        None,
+        Some(admin),
+    )
+    .await;
+    let entry = audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "job.create" && e["target_id"] == secret_job.as_str())
+        .unwrap_or_else(|| panic!("no job.create entry for {secret_job}: {audit}"));
+    let detail = &entry["detail"];
+    assert_eq!(detail["kind"], "download", "{detail}");
+    assert_eq!(detail["payload"]["url"], "http://f/x.bin", "{detail}");
+    assert_eq!(detail["payload"]["password"], "********", "{detail}");
+    assert_eq!(detail["policy"]["stages"], json!([25.0, 100.0]), "{detail}");
+    assert_eq!(detail["policy"]["max_in_flight"], 7, "{detail}");
+    let text = audit.to_string();
+    assert!(
+        !text.contains("rec0rd-pw") && !text.contains("enc:"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn bulk_jobs() {
     let (_c, store, app, id) = setup(None).await;
@@ -5752,8 +6593,8 @@ async fn accounts_sessions_roles_and_api_keys() {
         "viewers may read metrics"
     );
 
-    // Audit log names who acted.
-    let (_, audit) = call(&app, "GET", "/api/v1/audit", None, Some(viewer)).await;
+    // Audit log names who acted. Admin read: others see own records only (ADR-117).
+    let (_, audit, _) = call_cookie(&app, "GET", "/api/v1/audit", None, Some(&session)).await;
     let actors: Vec<&str> = audit["items"]
         .as_array()
         .unwrap()
@@ -5846,6 +6687,121 @@ async fn overview_figures() {
     assert_eq!(v["by_protocol"]["cwmp"], 1);
     assert_eq!(v["sessions_per_minute"][0]["n"], 1);
     assert_eq!(v["versions"][0]["version"], "1.0");
+}
+
+/// Adds a CWMP device with serial `sn`; last contact `ago` (`'2 hours'`) before now,
+/// `None` -> no contact.
+async fn device_with_contact(store: &Store, sn: &str, ago: Option<&str>) -> Uuid {
+    let id = store
+        .upsert_cwmp_device(
+            DEFAULT_TENANT,
+            &CwmpIdentity {
+                oui: "001122".into(),
+                product_class: "Box".into(),
+                serial_number: sn.into(),
+            },
+            &InformUpdate::default(),
+        )
+        .await
+        .unwrap()
+        .id;
+    sqlx::query("UPDATE devices SET last_contact_at = now() - $2::text::interval WHERE id = $1")
+        .bind(id)
+        .bind(ago)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    id
+}
+
+/// App on `store` with the given overdue threshold, no auth.
+fn app_with_overdue(store: &Store, minutes: i64) -> Router {
+    router(
+        store.clone(),
+        ApiConfig {
+            tenant_id: DEFAULT_TENANT,
+            device_overdue_minutes: minutes.into(),
+            ..ApiConfig::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn device_contact_state() {
+    // Setup device: contact now.
+    let (_c, store, default_app, now_id) = setup(None).await;
+    let never = device_with_contact(&store, "SN-never", None).await;
+    let old = device_with_contact(&store, "SN-old", Some("2 hours")).await;
+    let app = app_with_overdue(&store, 60);
+
+    let (s, v) = call(&app, "GET", "/api/v1/devices", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let state = |id: Uuid| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == id.to_string())
+            .map(|d| d["contact"].clone())
+            .unwrap()
+    };
+    assert_eq!(state(never), "never");
+    assert_eq!(state(now_id), "on_time");
+    assert_eq!(state(old), "overdue");
+
+    for (id, want) in [(never, "never"), (now_id, "on_time"), (old, "overdue")] {
+        let (s, d) = call(&app, "GET", &format!("/api/v1/devices/{id}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{d}");
+        assert_eq!(d["contact"], want, "{id}");
+    }
+
+    // Test config 0 -> 1500 min -> 2 h old contact on time.
+    let (s, d) = call(
+        &default_app,
+        "GET",
+        &format!("/api/v1/devices/{old}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    assert_eq!(d["contact"], "on_time");
+}
+
+#[tokio::test]
+async fn overview_contact_counts() {
+    let (_c, store, default_app, _now_id) = setup(None).await;
+    device_with_contact(&store, "SN-never", None).await;
+    device_with_contact(&store, "SN-old", Some("2 hours")).await;
+    let retired = device_with_contact(&store, "SN-retired", None).await;
+    sqlx::query("UPDATE devices SET status = 'retired' WHERE id = $1")
+        .bind(retired)
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+    let (s, v) = call(
+        &app_with_overdue(&store, 60),
+        "GET",
+        "/api/v1/overview",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["active"], 3);
+    assert_eq!(
+        v["contact"],
+        json!({ "on_time": 1, "overdue": 1, "never": 1, "overdue_after_minutes": 60 })
+    );
+
+    // Default (0 -> 1500): 2 h old contact on time; retired device not counted.
+    let (s, v) = call(&default_app, "GET", "/api/v1/overview", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["contact"],
+        json!({ "on_time": 2, "overdue": 0, "never": 1, "overdue_after_minutes": 1500 })
+    );
 }
 
 #[tokio::test]
@@ -6010,6 +6966,58 @@ async fn call_text(app: &Router, uri: &str, token: &str) -> (StatusCode, String)
     let status = resp.status();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+#[tokio::test]
+async fn audit_read_is_own_only_below_admin() {
+    // ADR-117: admin reads every record; operator + viewer read own records only.
+    let token = "admin-token";
+    let (_c, _store, app, device) = setup(Some(token)).await;
+    let mut keys = Vec::new();
+    for role in ["admin", "operator", "viewer"] {
+        let (s, k) = call(
+            &app,
+            "POST",
+            "/api/v1/api-keys",
+            Some(json!({ "name": format!("{role} tool"), "role": role })),
+            Some(token),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{k}");
+        keys.push(k["key"].as_str().unwrap().to_owned());
+    }
+    let (admin, operator, viewer) = (keys[0].as_str(), keys[1].as_str(), keys[2].as_str());
+    let tasks = format!("/api/v1/devices/{device}/tasks");
+    for key in [admin, operator] {
+        let task = json!({ "kind": "reboot", "connection_request": false });
+        let (s, v) = call(&app, "POST", &tasks, Some(task), Some(key)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let actors = async |uri: &str, key: &str| {
+        let (s, v) = call(&app, "GET", uri, None, Some(key)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["actor"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    let all = actors("/api/v1/audit", admin).await;
+    assert!(
+        all.iter().any(|a| a == "key:admin tool") && all.iter().any(|a| a == "key:operator tool"),
+        "{all:?}"
+    );
+    let own = actors("/api/v1/audit", operator).await;
+    assert!(!own.is_empty());
+    assert!(own.iter().all(|a| a == "key:operator tool"), "{own:?}");
+    // `?actor=` of someone else -> overridden, not an error.
+    let asked = actors("/api/v1/audit?actor=key:admin%20tool", operator).await;
+    assert!(!asked.is_empty());
+    assert!(asked.iter().all(|a| a == "key:operator tool"), "{asked:?}");
+    let seen = actors("/api/v1/audit", viewer).await;
+    assert!(seen.iter().all(|a| a == "key:viewer tool"), "{seen:?}");
 }
 
 #[tokio::test]
@@ -8129,7 +9137,8 @@ async fn preset_secrets_are_sealed_masked_and_kept_by_the_mask() {
         let (_, one) = call(&app, "GET", &uri("/wifi"), None, Some(&viewer)).await;
         let (_, history) = call(&app, "GET", &uri("/wifi/history"), None, Some(&viewer)).await;
         let (_, yaml) = call_text(&app, &uri("/export.yaml"), &viewer).await;
-        let (_, audit) = call(&app, "GET", "/api/v1/audit", None, Some(&viewer)).await;
+        // Admin read: viewer sees own records only (ADR-117) -> nothing to leak.
+        let (_, audit) = call(&app, "GET", "/api/v1/audit", None, Some(admin)).await;
         let (_, dry) = call_json(
             &app,
             "POST",
@@ -8460,6 +9469,239 @@ async fn call_json(
     token: &str,
 ) -> (StatusCode, Value) {
     call(app, method, uri, Some(body), Some(token)).await
+}
+
+/// Secret by parameter name (ADR-116): sealed + masked without the caller's `secret` flag
+/// (or with `false`), for task, job, preset save, import + dry run. No key -> 422.
+#[tokio::test]
+async fn named_secret_values_are_sealed_without_the_flag() {
+    use dhonomos_core::secrets::{job_context, preset_context, task_context};
+    let admin = "admin-token";
+    let (_c, store, _, id) = setup(Some(admin)).await;
+    let secrets = secret_box();
+    let app = router(
+        store.clone(),
+        ApiConfig {
+            bearer_token: Some(admin.into()),
+            tenant_id: DEFAULT_TENANT,
+            secrets: Some(secrets.clone()),
+            presets: dhonomos_core::Shared::<dhonomos_core::Presets>::default(),
+            presets_in_db: true,
+            ..ApiConfig::default()
+        },
+    );
+    let keyless = router(
+        store.clone(),
+        ApiConfig {
+            bearer_token: Some(admin.into()),
+            tenant_id: DEFAULT_TENANT,
+            presets: dhonomos_core::Shared::<dhonomos_core::Presets>::default(),
+            presets_in_db: true,
+            ..ApiConfig::default()
+        },
+    );
+    // No `secret` flag on the passphrase, `false` on the pre-shared key.
+    let spv = |value: &str| {
+        json!({ "kind": "set_parameter_values", "payload": { "values": [
+            { "name": "Device.WiFi.AccessPoint.1.Security.KeyPassphrase", "value": value },
+            { "name": "Device.WiFi.AccessPoint.1.Security.PreSharedKey",
+              "value": format!("{value}-psk"), "secret": false },
+            { "name": "Device.WiFi.SSID.1.SSID", "value": "visible" },
+        ] } })
+    };
+    let masked = |values: &Value| {
+        assert_eq!(values[0]["value"], "********", "{values}");
+        assert_eq!(values[1]["value"], "********", "{values}");
+        assert_eq!(values[2]["value"], "visible", "{values}");
+    };
+    let sealed = |payload: &Value, context: &str, plain: &str| {
+        let values = &payload["values"];
+        for entry in values.as_array().unwrap().iter().take(2) {
+            let v = entry["value"].as_str().unwrap();
+            assert!(v.starts_with("enc:v2:"), "{payload}");
+        }
+        assert_eq!(values[2]["value"], "visible");
+        let mut opened = payload.clone();
+        secrets.decrypt_fields(&mut opened, context).unwrap();
+        assert_eq!(opened["values"][0]["value"], plain);
+        assert_eq!(opened["values"][1]["value"], format!("{plain}-psk"));
+    };
+
+    // Task.
+    let tasks = format!("/api/v1/devices/{id}/tasks");
+    let (s, v) = call(&app, "POST", &tasks, Some(spv("task-wifi-pw")), Some(admin)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    masked(&v["payload"]["values"]);
+    let task_id: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    let (_, one) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/tasks/{task_id}"),
+        None,
+        Some(admin),
+    )
+    .await;
+    masked(&one["payload"]["values"]);
+    let stored = store.get_task(task_id).await.unwrap().unwrap().payload;
+    sealed(&stored, &task_context(task_id), "task-wifi-pw");
+
+    // Job.
+    let job = json!({ "name": "wifi", "target": { "oui": "001122" }, "task": spv("job-wifi-pw") });
+    let (s, v) = call(&app, "POST", "/api/v1/jobs", Some(job), Some(admin)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    masked(&v["task"]["payload"]["values"]);
+    let job_id: Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    let stored = store.get_job(job_id).await.unwrap().unwrap().task_payload;
+    sealed(&stored, &job_context(job_id), "job-wifi-pw");
+
+    // Preset save.
+    let definition = json!({ "when": { "events": ["1 BOOT"] }, "run": [spv("preset-wifi-pw")] });
+    let (s, v) = call(
+        &app,
+        "PUT",
+        "/api/v1/presets/named",
+        Some(json!({ "definition": definition })),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    masked(&v["definition"]["run"][0]["payload"]["values"]);
+    let row = |name: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .list_presets(DEFAULT_TENANT)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == name)
+                .unwrap()
+        }
+    };
+    let saved = row("named").await;
+    sealed(
+        &saved.definition["run"][0]["payload"],
+        &preset_context(saved.id, 0),
+        "preset-wifi-pw",
+    );
+
+    // Preset import.
+    let yaml = "presets:\n  - name: imported\n    run:\n      - kind: set_parameter_values\n        payload:\n          values:\n            - { name: Device.WiFi.AccessPoint.1.Security.KeyPassphrase, value: import-wifi-pw }\n            - { name: Device.WiFi.AccessPoint.1.Security.PreSharedKey, value: import-wifi-pw-psk, secret: false }\n            - { name: Device.WiFi.SSID.1.SSID, value: visible }\n";
+    let import = json!({ "yaml": yaml });
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/v1/presets/import",
+        Some(import.clone()),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["created"]),
+        (StatusCode::OK, &json!(["imported"])),
+        "{v}"
+    );
+    let imported = row("imported").await;
+    sealed(
+        &imported.definition["run"][0]["payload"],
+        &preset_context(imported.id, 0),
+        "import-wifi-pw",
+    );
+    // Same file again: given secret -> updated, not compared as plain text.
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/v1/presets/import",
+        Some(import.clone()),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["updated"]),
+        (StatusCode::OK, &json!(["imported"])),
+        "{v}"
+    );
+
+    // Preset dry run with a draft: masked like a flagged value.
+    let draft = json!({ "device_id": id, "events": ["1 BOOT"], "draft": {
+        "name": "draft", "when": { "events": ["1 BOOT"] }, "run": [spv("draft-wifi-pw")] } });
+    let (s, dry) = call(
+        &app,
+        "POST",
+        "/api/v1/presets/dry-run",
+        Some(draft),
+        Some(admin),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{dry}");
+    let item = dry["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["preset"] == "draft")
+        .unwrap_or_else(|| panic!("{dry}"));
+    masked(&item["payload"]["values"]);
+
+    // No plain value or ciphertext in lists or the audit trail.
+    let (_, list) = call(&app, "GET", &tasks, None, Some(admin)).await;
+    let (_, jobs) = call(&app, "GET", "/api/v1/jobs", None, Some(admin)).await;
+    let (_, presets) = call(&app, "GET", "/api/v1/presets", None, Some(admin)).await;
+    let (_, audit) = call(&app, "GET", "/api/v1/audit", None, Some(admin)).await;
+    for out in [&list, &jobs, &presets, &audit, &dry] {
+        let out = out.to_string();
+        for secret in ["wifi-pw", "enc:"] {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
+    }
+
+    // No --secrets-key -> refused like a flagged secret, nothing stored.
+    let refused = |s: StatusCode, v: &Value| {
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("--secrets-key"),
+            "{v}"
+        );
+    };
+    let (s, v) = call(
+        &keyless,
+        "POST",
+        &tasks,
+        Some(spv("x-wifi-pw")),
+        Some(admin),
+    )
+    .await;
+    refused(s, &v);
+    let job = json!({ "name": "wifi", "target": { "oui": "001122" }, "task": spv("x-wifi-pw") });
+    let (s, v) = call(&keyless, "POST", "/api/v1/jobs", Some(job), Some(admin)).await;
+    refused(s, &v);
+    let definition = json!({ "run": [spv("x-wifi-pw")] });
+    let (s, v) = call(
+        &keyless,
+        "PUT",
+        "/api/v1/presets/keyless",
+        Some(json!({ "definition": definition })),
+        Some(admin),
+    )
+    .await;
+    refused(s, &v);
+    let yaml = "presets:\n  - name: keyless\n    run:\n      - kind: set_parameter_values\n        payload:\n          values:\n            - { name: Device.WiFi.AccessPoint.1.Security.KeyPassphrase, value: x-wifi-pw }\n";
+    let (s, v) = call(
+        &keyless,
+        "POST",
+        "/api/v1/presets/import",
+        Some(json!({ "yaml": yaml })),
+        Some(admin),
+    )
+    .await;
+    refused(s, &v);
+    assert!(
+        !store
+            .list_presets(DEFAULT_TENANT)
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.name == "keyless")
+    );
 }
 
 /// Presets from a file: secrets as in the file; API shows the mask.

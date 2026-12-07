@@ -43,9 +43,15 @@ data-encoding = "2"
 getrandom = "0.4"
 hmac = "0.13"
 http-body-util = "0.1"
+# IANA zones of job windows (ADR-116). Bundled tzdb only: scratch image has no zoneinfo, no
+# system lookup -> same rules on dev host and image.
+jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1"] }
 libc = "0.2"
+# IP_PKTINFO / IPV6_PKTINFO recvmsg/sendmsg of the STUN socket (T162). Already in the tree
+# via rtnetlink; safe wrappers, since the workspace forbids unsafe.
+nix = { version = "0.30", default-features = false, features = ["net", "uio"] }
 md-5 = "0.11"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }

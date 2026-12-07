@@ -924,6 +924,31 @@ async fn a_device_without_wireguard_is_unsupported_and_left_alone() {
 }
 
 #[tokio::test]
+async fn a_boot_does_not_re_read_a_device_without_wireguard() {
+    let hub_key = generate_keypair().unwrap().public;
+    let w = world(false, "device", Some(&hub_key)).await;
+    let mut cpe = Cpe::new(FakeOptions {
+        supported: false,
+        ..firmware_b()
+    });
+    session(w.addr, inform("A", &["0 BOOTSTRAP", "1 BOOT"]), &mut cpe).await;
+    assert_eq!(
+        member(&w.store, w.ma).await.device_state.as_deref(),
+        Some("unsupported")
+    );
+    let before = wg_tasks(&w.store, w.a).await.len();
+    // Plain boot, same firmware -> no forced run on an unsupported device (5GB40RW: 9005
+    // on every boot).
+    let requests = session(w.addr, inform("A", &["1 BOOT"]), &mut cpe).await;
+    assert!(requests.is_empty(), "{requests:?}");
+    assert_eq!(wg_tasks(&w.store, w.a).await.len(), before);
+    assert_eq!(
+        member(&w.store, w.ma).await.device_state.as_deref(),
+        Some("unsupported")
+    );
+}
+
+#[tokio::test]
 async fn a_hub_without_a_key_blocks_until_it_has_one() {
     let w = world(false, "device", None).await;
     let mut cpe = Cpe::new(firmware_b());

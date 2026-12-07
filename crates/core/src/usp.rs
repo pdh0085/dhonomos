@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dhonomos_store::{DeviceInfo, NewTask, ParamUpdate, Store};
 use dhonomos_usp_controller::{Controller, Handler, UspError};
-use dhonomos_usp_mtp::{MqttConfig, MqttMtp, MultiMtp, WsMtp};
+use dhonomos_usp_mtp::{MqttConfig, MqttMtp, MqttVersion, MultiMtp, WsMtp};
 use dhonomos_usp_proto::UspVersion;
 use dhonomos_usp_proto::msg::{self, notify::Notification, request::ReqType};
 use serde_json::json;
@@ -23,13 +23,15 @@ use crate::param_prune::{self, Mode, Reported};
 use crate::param_store;
 use crate::task::TaskKind;
 use crate::usp_map;
-use crate::wireguard::{WgAnswer, WgHost};
+use crate::wireguard::{WgAnswer, WgForce, WgHost};
 
 /// USP settings.
 #[derive(Debug, Clone)]
 pub struct UspConfig {
     /// MQTT broker + Controller topic, if Agents use MQTT.
     pub mqtt: Option<MqttConfig>,
+    /// MQTT version of the `mqtt` client (design 16, sec. 5).
+    pub mqtt_version: MqttVersion,
     /// Agents may connect over WebSocket -> serve router of [`UspService::ws_mtp`].
     pub websocket: bool,
     /// Embedded STOMP broker, if Agents may use STOMP -> serve [`UspService::stomp_mtp`].
@@ -132,6 +134,9 @@ struct Inner {
     files: Option<crate::files::FileSigner>,
     secrets: Option<Arc<crate::secrets::SecretBox>>,
     ctrl: Controller<MultiMtp, Sink>,
+    /// Our EndpointID (= [`UspConfig::endpoint_id`]) -> find our entry in the Agent
+    /// Controller table ([`UspService::refresh_trust`]).
+    controller_eid: String,
     /// Wait of whole-model requests (see [`reads_whole_model`]), ms ([`UspService::set_timeouts`]).
     full_read_timeout_ms: AtomicU64,
     onboarding: crate::Onboarding,
@@ -144,7 +149,13 @@ struct Inner {
     learning: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// WireGuard runs on Agents (ADR-110 stage 4).
     wg: crate::wireguard::WgRunner,
+    /// [`UspService::set_controller_certificate`].
+    controller_certificate: std::sync::RwLock<Option<CertificateSource>>,
 }
+
+/// Current Controller TLS leaf certificate as PEM; `None` -> none (no TLS listener).
+/// Closure, not the pki resolver: core does not depend on dhonomos-pki.
+pub type CertificateSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// `req` asks for the whole data model = Get or GetSupportedDM incl. root object (`Device.`).
 /// Large model or slow Agent -> much slower answer than an ordinary request + big answer.
@@ -360,7 +371,7 @@ impl UspService {
         let (in_tx, inbound) = mpsc::channel(4096);
         let mut mtp = MultiMtp::default();
         if let Some(mqtt) = config.mqtt {
-            let (client, mut rx) = MqttMtp::start(mqtt);
+            let (client, mut rx) = MqttMtp::start_with(mqtt, config.mqtt_version);
             let tx = in_tx.clone();
             tokio::spawn(async move {
                 while let Some(i) = rx.recv().await {
@@ -423,6 +434,7 @@ impl UspService {
             metrics: config.metrics,
             files: config.files,
             secrets: config.secrets,
+            controller_eid: config.endpoint_id.clone(),
             ctrl: Controller::new(config.endpoint_id, mtp, Sink(tx), config.request_timeout),
             full_read_timeout_ms: AtomicU64::new(millis(
                 config.full_read_timeout.max(config.request_timeout),
@@ -433,6 +445,7 @@ impl UspService {
             again: Mutex::new(HashSet::new()),
             learning: Mutex::new(HashMap::new()),
             wg,
+            controller_certificate: std::sync::RwLock::new(None),
         });
         let runner = inner.clone();
         tokio::spawn(async move { runner.ctrl.run(inbound).await });
@@ -528,6 +541,28 @@ impl UspService {
     /// (`UspConfig::auto_subscribe`).
     pub fn set_auto_subscribe(&self, on: bool) {
         self.inner.auto_subscribe.store(on, Ordering::Relaxed);
+    }
+
+    /// Where the Controller's own TLS certificate comes from (AddMyCertificate,
+    /// design 18 sec. 3 item 2). Later call replaces the earlier source.
+    pub fn set_controller_certificate(&self, source: CertificateSource) {
+        *self
+            .inner
+            .controller_certificate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
+    }
+
+    /// Controller TLS leaf certificate PEM now presented; `None` -> no source / empty chain.
+    pub(crate) fn controller_certificate(&self) -> Option<String> {
+        // Clone the source out -> the closure runs without the lock held.
+        let source = self
+            .inner
+            .controller_certificate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        source()
     }
 
     /// Embedded STOMP broker, if enabled -> serve where Agents connect.
@@ -640,6 +675,8 @@ impl UspService {
                 // Known Agent lost the Controller subscriptions? (ADR-107)
                 let boot_subscription_missing = self.inner.auto_subscribe.load(Ordering::Relaxed)
                     && self.ensure_subscriptions(&eid).await;
+                // Role the Agent gave us (US-08). Every connect, never fails the connect.
+                self.refresh_trust(device.id, &eid).await;
                 // = CWMP zero-touch: new Agent or other firmware -> read whole.
                 // Same for lost state (factory reset, DB wiped): our `dhonomos-boot`
                 // subscription is gone (ADR-107).
@@ -670,7 +707,11 @@ impl UspService {
                     .start(
                         device.id,
                         &device.status,
-                        first_contact || firmware_changed || boot_subscription_missing,
+                        if first_contact || firmware_changed || boot_subscription_missing {
+                            WgForce::ZeroTouch
+                        } else {
+                            WgForce::No
+                        },
                         &crate::wireguard::now_text(),
                     )
                     .await;
@@ -941,6 +982,75 @@ impl UspService {
             }
         }
         boot_missing
+    }
+
+    /// Read the Controller trust state on the Agent -> `attributes.usp_trust` +
+    /// `usp_trust_roles` (US-08, design 18 sec. 3 item 1).
+    /// Per-path errors (7026 = hidden by the Agent's role) -> recorded as read, maybe
+    /// `known: false`. No answer / Error message / other response -> `debug!`, attribute kept.
+    /// Returns the [`usp_map::trust_state`] read (`None` = no Get answer), even if storing failed.
+    async fn refresh_trust(&self, device: Uuid, eid: &str) -> Option<serde_json::Value> {
+        let req = ReqType::Get(msg::Get {
+            param_paths: vec![
+                "Device.LocalAgent.Controller.".into(),
+                "Device.LocalAgent.ControllerTrust.UntrustedRole".into(),
+                "Device.LocalAgent.ControllerTrust.TOFUAllowed".into(),
+            ],
+            max_depth: 0,
+        });
+        let resp = match self.request(eid, req).await {
+            Ok(r) => r,
+            Err(e) => {
+                debug!(agent = %eid, error = %e, "reading the Controller trust state failed");
+                return None;
+            }
+        };
+        let Some(msg::response::RespType::GetResp(g)) = resp.resp_type else {
+            debug!(agent = %eid, "reading the Controller trust state: not a Get response");
+            return None;
+        };
+        // Not `usp_map::apply`: all paths failed -> Err there, but = valid "nothing readable".
+        let params: Vec<ParamUpdate> = g
+            .req_path_results
+            .iter()
+            .filter(|r| r.err_code == 0)
+            .flat_map(|r| &r.resolved_path_results)
+            .flat_map(|res| {
+                res.result_params.iter().map(|(name, value)| ParamUpdate {
+                    path: format!("{}{name}", res.resolved_path),
+                    value: Some(value.clone()),
+                    ..ParamUpdate::default()
+                })
+            })
+            .collect();
+        let state = usp_map::trust_state(&params, &self.inner.controller_eid);
+        // API limit 50 keys/device -> count the others first.
+        let existing = match self.inner.store.get_device(device).await {
+            Ok(Some(d)) => d.attributes.as_object().map_or(0, |o| {
+                o.keys()
+                    .filter(|k| !matches!(k.as_str(), "usp_trust" | "usp_trust_roles"))
+                    .count()
+            }),
+            Ok(None) => return Some(state),
+            Err(e) => {
+                debug!(agent = %eid, %device, error = %e, "reading device attributes failed");
+                return Some(state);
+            }
+        };
+        // Attributes = strings only -> flat keys, not the JSON object.
+        let Some(attrs) = usp_map::trust_attributes(&state, existing) else {
+            debug!(agent = %eid, %device, "no room for the trust attributes (50 keys)");
+            return Some(state);
+        };
+        if let Err(e) = self
+            .inner
+            .store
+            .merge_attributes(self.inner.tenant_id, &[device], &[attrs])
+            .await
+        {
+            debug!(agent = %eid, %device, error = %e, "storing the Controller trust state failed");
+        }
+        Some(state)
     }
 
     /// Subscription IDs of the Agent. `None` -> not readable.
@@ -1269,11 +1379,18 @@ impl UspService {
                     // Every boot forces the run, not only factory reset: boot may come with
                     // lost config (e.g. factory reset + restore from backup).
                     // One read of `Device.WireGuard.` per boot = cheap.
+                    // Unsupported device -> no force, waits for RETRY_AFTER (read would only
+                    // fail again).
                     match store.device_status(device).await {
                         Ok(Some(status)) => {
                             self.inner
                                 .wg
-                                .start(device, &status, true, &crate::wireguard::now_text())
+                                .start(
+                                    device,
+                                    &status,
+                                    WgForce::Boot,
+                                    &crate::wireguard::now_text(),
+                                )
                                 .await;
                         }
                         Ok(None) => {}
@@ -1297,35 +1414,56 @@ impl UspService {
                 use msg::notify::operation_complete::OperationResp;
                 let outcome = match &oc.operation_resp {
                     Some(OperationResp::CmdFailure(f)) => {
-                        Err(format!("{} {}", f.err_code, f.err_msg))
+                        Err(usp_map::failure_text(f.err_code, &f.err_msg))
                     }
                     Some(OperationResp::ReqOutputArgs(a)) => Ok(json!({ "output": a.output_args })),
                     None => Ok(json!({})),
                 };
                 if let Ok(task) = oc.command_key.parse::<Uuid>() {
-                    // Diagnostics -> normalized result (DG-01).
                     // Command key = task ID -> only for own tasks of this device (L-1).
-                    let diagnostic = match (&oc.operation_resp, store.get_task(task).await) {
-                        (Some(OperationResp::ReqOutputArgs(a)), Ok(Some(t)))
-                            if t.device_id == device =>
-                        {
-                            match TaskKind::from_row(&t.kind, &t.payload) {
-                                Ok(TaskKind::Diagnostic { test, .. }) => {
+                    let own = match store.get_task(task).await {
+                        Ok(Some(t)) if t.device_id == device => {
+                            TaskKind::from_row(&t.kind, &t.payload).ok()
+                        }
+                        _ => None,
+                    };
+                    let trust_task = matches!(
+                        own,
+                        Some(TaskKind::ChallengeResponse { .. } | TaskKind::AddMyCertificate)
+                    );
+                    match (&oc.operation_resp, &outcome) {
+                        // Final: complete_task would requeue -> challenge value resent,
+                        // counted against the device's Retries.
+                        (_, Err(e)) if trust_task => {
+                            let _ = store.fail_task(task, e).await;
+                        }
+                        (Some(OperationResp::ReqOutputArgs(a)), _) => {
+                            let result = match own {
+                                // Diagnostics -> normalized result (DG-01).
+                                Some(TaskKind::Diagnostic { test, .. }) => {
                                     let raw = a
                                         .output_args
                                         .iter()
                                         .map(|(k, v)| (k.clone(), v.clone()))
                                         .collect();
-                                    Some(crate::diagnostics::outcome(test, &raw))
+                                    crate::diagnostics::outcome(test, &raw)
                                 }
-                                _ => None,
-                            }
+                                // Async RequestChallenge -> same capped result as sync.
+                                // `challenge` = as stored (Alias not resolved there).
+                                Some(TaskKind::RequestChallenge { challenge, .. }) => {
+                                    usp_map::challenge_result(&a.output_args, &challenge)
+                                }
+                                Some(ref k) if trust_task => {
+                                    Ok(usp_map::async_trust_result(k, &oc.obj_path))
+                                }
+                                _ => outcome.clone(),
+                            };
+                            let _ = store.complete_task(device, task, result).await;
                         }
-                        _ => None,
-                    };
-                    let _ = store
-                        .complete_task(device, task, diagnostic.unwrap_or_else(|| outcome.clone()))
-                        .await;
+                        _ => {
+                            let _ = store.complete_task(device, task, outcome.clone()).await;
+                        }
+                    }
                 }
                 (
                     "usp_operation_complete",
@@ -1432,6 +1570,187 @@ impl UspService {
         usp_map::firmware_download(&bank, &kind, key)
     }
 
+    /// SMM (US-15): resolve the file; update/uninstall -> live Get, DU path by UUID.
+    /// Live read, not the snapshot -> DU list changes with every install.
+    async fn du_request(
+        &self,
+        device: Uuid,
+        eid: &str,
+        kind: TaskKind,
+        key: &str,
+    ) -> Result<ReqType, String> {
+        let kind = crate::files::resolve_download(
+            &self.inner.store,
+            self.inner.files.as_ref(),
+            self.inner.tenant_id,
+            device,
+            kind,
+        )
+        .await?;
+        let (uuid, version) = match &kind {
+            TaskKind::UpdateDu { uuid, version, .. }
+            | TaskKind::UninstallDu { uuid, version, .. } => (uuid, version),
+            // Install -> no existing unit to find.
+            _ => return usp_map::du_request(&kind, None, key),
+        };
+        let get = ReqType::Get(msg::Get {
+            param_paths: vec!["Device.SoftwareModules.DeploymentUnit.".into()],
+            max_depth: 0,
+        });
+        let resp = self
+            .request(eid, get)
+            .await
+            .map_err(|e| format!("reading deployment units: {e}"))?;
+        let units = usp_map::apply(&TaskKind::GetParameterValues { names: vec![] }, &resp)?;
+        let du = usp_map::deployment_unit(&units.params, uuid, version)?;
+        usp_map::du_request(&kind, Some(&du), key)
+    }
+
+    /// `request_challenge` with an Alias -> live Get of the Challenge table -> same task
+    /// with the instance path. Other kinds + paths unchanged.
+    async fn resolve_challenge(&self, eid: &str, kind: TaskKind) -> Result<TaskKind, String> {
+        let TaskKind::RequestChallenge {
+            challenge,
+            expiration_seconds,
+        } = kind
+        else {
+            return Ok(kind);
+        };
+        let challenge = match usp_map::challenge_instance(&challenge)? {
+            Some(path) => path,
+            None => {
+                let get = ReqType::Get(msg::Get {
+                    param_paths: vec![usp_map::CHALLENGE_TABLE.into()],
+                    max_depth: 0,
+                });
+                let resp = self
+                    .request(eid, get)
+                    .await
+                    .map_err(|e| format!("reading challenges: {e}"))?;
+                let found = usp_map::apply(&TaskKind::GetParameterValues { names: vec![] }, &resp)
+                    .map_err(|e| format!("reading challenges: {e}"))?;
+                usp_map::challenge_by_alias(&found.params, challenge.trim())?
+            }
+        };
+        Ok(TaskKind::RequestChallenge {
+            challenge,
+            expiration_seconds,
+        })
+    }
+
+    /// `challenge_response` / `add_my_certificate` (US-08, design 18 sec. 3 item 2).
+    /// Each step a live request; any error -> task failed (no resend, see `drain`).
+    async fn trust_task(
+        &self,
+        device: Uuid,
+        eid: &str,
+        kind: &TaskKind,
+        key: &str,
+    ) -> TrustOutcome {
+        match kind {
+            TaskKind::ChallengeResponse {
+                challenge_id,
+                value,
+                add_my_certificate,
+            } => {
+                // `value` = secret: only in the request, never in a log or error text.
+                let req = usp_map::challenge_response(challenge_id, value, key);
+                let answer = match self.request(eid, req).await {
+                    Ok(resp) => usp_map::operate_answer(&resp),
+                    Err(e) => Err(step_error("ChallengeResponse()", e)),
+                };
+                match answer {
+                    Ok(usp_map::OperateAnswer::Done) => {}
+                    // Async -> OperationComplete (command key = task ID) completes the task;
+                    // no AddMyCertificate, the outcome is not known here.
+                    Ok(usp_map::OperateAnswer::Pending(request)) => {
+                        return TrustOutcome::Waiting(serde_json::json!({
+                            "operations": [{
+                                "command": "Device.LocalAgent.ControllerTrust.ChallengeResponse()",
+                                "request": request,
+                            }],
+                        }));
+                    }
+                    Err(e) => return TrustOutcome::Failed(e),
+                }
+                // Accepted -> role granted; a failed certificate step does not undo that.
+                // Own command key: not a task ID -> an OperationComplete cannot overwrite
+                // this task's result.
+                let certificate = if *add_my_certificate {
+                    Some(
+                        match self
+                            .add_certificate(eid, &format!("{key}-certificate"))
+                            .await
+                        {
+                            Ok((controller, None)) => Ok(controller),
+                            Ok((_, Some(request))) => Err(format!(
+                                "AddMyCertificate() runs asynchronously on the device ({request}); outcome not tracked"
+                            )),
+                            Err(e) => Err(e),
+                        },
+                    )
+                } else {
+                    None
+                };
+                let trust = self.refresh_trust(device, eid).await;
+                TrustOutcome::Done(usp_map::challenge_response_result(
+                    certificate,
+                    trust.as_ref(),
+                ))
+            }
+            TaskKind::AddMyCertificate => match self.add_certificate(eid, key).await {
+                Ok((controller, None)) => {
+                    TrustOutcome::Done(usp_map::add_my_certificate_result(&controller))
+                }
+                // Async -> OperationComplete (command key = task ID) completes the task.
+                Ok((controller, Some(request))) => TrustOutcome::Waiting(serde_json::json!({
+                    "operations": [{
+                        "command": format!("{controller}AddMyCertificate()"),
+                        "request": request,
+                    }],
+                })),
+                Err(e) => TrustOutcome::Failed(e),
+            },
+            other => {
+                TrustOutcome::Failed(format!("{} is not a Controller trust task", other.name()))
+            }
+        }
+    }
+
+    /// AddMyCertificate step: current Controller TLS leaf -> our Controller entry.
+    /// `Ok((entry, None))` = added; `Ok((entry, Some(request)))` = runs async on the device.
+    async fn add_certificate(
+        &self,
+        eid: &str,
+        key: &str,
+    ) -> Result<(String, Option<String>), String> {
+        // Before any device round trip: nothing to send without a certificate.
+        let certificate = self
+            .controller_certificate()
+            .ok_or("no Controller TLS certificate (USP TLS listeners are off)")?;
+        let get = ReqType::Get(msg::Get {
+            param_paths: vec![usp_map::CONTROLLER_TABLE.into()],
+            max_depth: 0,
+        });
+        let resp = self
+            .request(eid, get)
+            .await
+            .map_err(|e| format!("reading Controller entries: {e}"))?;
+        let found = usp_map::apply(&TaskKind::GetParameterValues { names: vec![] }, &resp)
+            .map_err(|e| format!("reading Controller entries: {e}"))?;
+        let controller = usp_map::controller_entry(&found.params, &self.inner.controller_eid)
+            .ok_or("this Controller has no entry on the device")?;
+        let req = usp_map::add_my_certificate(&controller, &certificate, key);
+        let resp = self
+            .request(eid, req)
+            .await
+            .map_err(|e| step_error("AddMyCertificate()", e))?;
+        match usp_map::operate_answer(&resp)? {
+            usp_map::OperateAnswer::Done => Ok((controller, None)),
+            usp_map::OperateAnswer::Pending(request) => Ok((controller, Some(request))),
+        }
+    }
+
     /// Vendor config backup/restore, vendor log upload (CO-08).
     /// Command of the first VendorConfigFile (or VendorLogFile) instance of the device.
     async fn file_transfer_request(
@@ -1522,12 +1841,56 @@ impl UspService {
                         continue;
                     }
                 };
+            // request_challenge by Alias -> live Get -> instance path (result names it).
+            let kind = match self.resolve_challenge(eid, kind).await {
+                Ok(k) => k,
+                Err(e) => {
+                    let _ = store.fail_task(task.id, &e).await;
+                    continue;
+                }
+            };
             let key = task.id.to_string();
+            if matches!(
+                kind,
+                TaskKind::ChallengeResponse { .. } | TaskKind::AddMyCertificate
+            ) {
+                info!(%device, agent = %eid, task = %task.id, kind = %task.kind, "sending USP task");
+                // Several requests, outcome recorded here. Lost connection -> failed, not
+                // requeued: a resent ChallengeResponse counts against the device's Retries.
+                let (outcome, recorded) = match self.trust_task(device, eid, &kind, &key).await {
+                    TrustOutcome::Done(result) => (
+                        "response",
+                        store
+                            .complete_task(device, task.id, Ok(result))
+                            .await
+                            .map(|_| ()),
+                    ),
+                    TrustOutcome::Waiting(result) => (
+                        "response",
+                        store.mark_task_waiting(task.id, &result).await.map(|_| ()),
+                    ),
+                    TrustOutcome::Failed(e) => {
+                        ("fault", store.fail_task(task.id, &e).await.map(|_| ()))
+                    }
+                };
+                metrics::counter!("dhonomos_tasks_completed_total", "kind" => kind.name(), "outcome" => outcome).increment(1);
+                if let Err(e) = recorded {
+                    warn!(%device, task = %task.id, error = %e, "recording the task outcome failed");
+                }
+                continue;
+            }
             let req = if let Some(table) = usp_map::transfer_table(&kind) {
                 self.file_transfer_request(device, eid, table, kind.clone(), &key)
                     .await
             } else if matches!(kind, TaskKind::Download { .. }) {
                 self.firmware_request(device, eid, kind.clone(), &key).await
+            } else if matches!(
+                kind,
+                TaskKind::InstallDu { .. }
+                    | TaskKind::UpdateDu { .. }
+                    | TaskKind::UninstallDu { .. }
+            ) {
+                self.du_request(device, eid, kind.clone(), &key).await
             } else {
                 usp_map::to_request(&kind, &key)
             };
@@ -1591,7 +1954,7 @@ impl UspService {
                 }
                 Err(UspError::Agent { code, message }) => {
                     metrics::counter!("dhonomos_tasks_completed_total", "kind" => kind.name(), "outcome" => "fault").increment(1);
-                    let text = format!("{} {message}", code.0);
+                    let text = usp_map::failure_text(code.0, &message);
                     let _ = store.fail_task(task.id, &text).await;
                     wg.completed(self, device, task.id, &kind, WgAnswer::Refused(&text))
                         .await;
@@ -1741,6 +2104,23 @@ fn device_info(get: impl Fn(&str) -> Option<String>) -> DeviceInfo {
         software_version: get("SoftwareVersion"),
         hardware_version: get("HardwareVersion"),
         data_model: Some("Device".into()),
+    }
+}
+
+/// Outcome of [`UspService::trust_task`] -> task state.
+enum TrustOutcome {
+    Done(serde_json::Value),
+    /// Async Operate -> waiting for OperationComplete; interim result.
+    Waiting(serde_json::Value),
+    Failed(String),
+}
+
+/// Error of one request of a multi-step task -> task error text.
+/// Agent Error message -> [`usp_map::failure_text`] (7006 hint).
+fn step_error(command: &str, e: UspError) -> String {
+    match e {
+        UspError::Agent { code, message } => usp_map::failure_text(code.0, &message),
+        other => format!("{command}: {other}"),
     }
 }
 

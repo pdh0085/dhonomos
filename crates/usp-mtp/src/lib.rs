@@ -1,4 +1,4 @@
-//! USP MTPs: MQTT 5 (US-04, external or embedded broker), WebSocket (US-05),
+//! USP MTPs: MQTT 5 (US-04, external or embedded broker; embedded also 3.1.1), WebSocket (US-05),
 //! STOMP 1.2 with embedded broker (US-06).
 
 mod close;
@@ -8,6 +8,7 @@ mod heard;
 mod identity;
 pub mod mqtt;
 pub mod mqtt_broker;
+pub mod mqtt_v4;
 pub mod stomp;
 pub mod tls_bridge;
 pub mod ws;
@@ -15,7 +16,7 @@ pub mod ws_client;
 
 pub use close::CloseReason;
 pub use dynsec::{Dynsec, DynsecConfig, DynsecError};
-pub use mqtt::{Inbound, MqttConfig, MqttMtp, MtpError};
+pub use mqtt::{Inbound, MqttConfig, MqttMtp, MqttVersion, MtpError};
 pub use mqtt_broker::{MQTT_BROKER_PREFIX, MqttBrokerConfig, MqttBrokerMtp};
 pub use stomp::{STOMP_PREFIX, StompConfig, StompMtp};
 pub use tls_bridge::MqttTls;

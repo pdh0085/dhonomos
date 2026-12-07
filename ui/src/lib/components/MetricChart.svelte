@@ -1,5 +1,6 @@
 <script lang="ts">
 	import type { SeriesPoint } from '$lib/api';
+	import { formatTime, formatTimeFull } from '$lib/time';
 
 	let {
 		points,
@@ -45,13 +46,8 @@
 	const plain = (v: number) =>
 		Math.abs(v) >= 1e6 ? v.toExponential(2) : Number.isInteger(v) ? String(v) : v.toFixed(2);
 	const fmt = $derived(format ?? plain);
-	const when = (t: number) =>
-		new Date(t).toLocaleString(undefined, {
-			month: 'short',
-			day: 'numeric',
-			hour: '2-digit',
-			minute: '2-digit'
-		});
+	// Axis ends: `MM-DD HH:mm` (24 h, local); year in the <title>, ranges are <= days.
+	const when = (t: number) => formatTime(t).slice(5);
 </script>
 
 {#if geo}
@@ -68,13 +64,15 @@
 		{/each}
 		<polygon points={geo.band} class="fill-teal-100" />
 		<polyline points={geo.line} fill="none" class="stroke-teal-700" stroke-width="1.5" />
-		<text x={PAD.l} y={H - 6} class="fill-slate-500 text-[22px] md:text-[11px]">{when(geo.x0)}</text
+		<text x={PAD.l} y={H - 6} class="fill-slate-500 text-[22px] md:text-[11px]"
+			><title>{formatTimeFull(geo.x0)}</title>{when(geo.x0)}</text
 		>
 		<text
 			x={W - PAD.r}
 			y={H - 6}
 			text-anchor="end"
-			class="fill-slate-500 text-[22px] md:text-[11px]">{when(geo.x1)}</text
+			class="fill-slate-500 text-[22px] md:text-[11px]"
+			><title>{formatTimeFull(geo.x1)}</title>{when(geo.x1)}</text
 		>
 	</svg>
 {/if}

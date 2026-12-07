@@ -338,8 +338,8 @@ pub fn not_for_other_devices(file_id: Uuid) -> String {
     )
 }
 
-/// `file_id` download -> fill in signed URL for the device + file metadata.
-/// Other tasks pass through. Device-uploaded file -> refused for any other device.
+/// `file_id` download (`download`, `schedule_download`, `install_du`, `update_du`) -> fill in signed URL for the device
+/// + file metadata. Other tasks pass through. Device-uploaded file -> refused for any other device.
 pub async fn resolve_download(
     store: &Store,
     signer: Option<&FileSigner>,
@@ -347,16 +347,7 @@ pub async fn resolve_download(
     device: Uuid,
     kind: crate::TaskKind,
 ) -> Result<crate::TaskKind, String> {
-    let crate::TaskKind::Download {
-        file_id: Some(file_id),
-        file_type,
-        username,
-        password,
-        target_file_name,
-        delay_seconds,
-        ..
-    } = kind
-    else {
+    let Some(file_id) = kind.file_id() else {
         return Ok(kind);
     };
     let signer = signer.ok_or("the file server is not configured")?;
@@ -371,24 +362,82 @@ pub async fn resolve_download(
     if file.device_id.is_some_and(|owner| owner != device) {
         return Err(not_for_other_devices(file_id));
     }
-    Ok(crate::TaskKind::Download {
-        file_id: Some(file_id),
-        file_type: if file_type.is_empty() {
-            file.file_type
+    let or_file = |given: String, stored: &str| {
+        if given.is_empty() {
+            stored.to_owned()
         } else {
-            file_type
+            given
+        }
+    };
+    let url = signer.url(file_id, &file.name, device);
+    let file_size = u32::try_from(file.size_bytes).unwrap_or(0);
+    Ok(match kind {
+        crate::TaskKind::Download {
+            file_type,
+            username,
+            password,
+            target_file_name,
+            delay_seconds,
+            ..
+        } => crate::TaskKind::Download {
+            file_id: Some(file_id),
+            file_type: or_file(file_type, &file.file_type),
+            url,
+            username,
+            password,
+            file_size,
+            sha256: file.sha256.iter().map(|b| format!("{b:02x}")).collect(),
+            target_file_name: or_file(target_file_name, &file.name),
+            delay_seconds,
         },
-        url: signer.url(file_id, &file.name, device),
-        username,
-        password,
-        file_size: u32::try_from(file.size_bytes).unwrap_or(0),
-        sha256: file.sha256.iter().map(|b| format!("{b:02x}")).collect(),
-        target_file_name: if target_file_name.is_empty() {
-            file.name
-        } else {
-            target_file_name
+        // CWMP ScheduleDownload: no checksum argument -> no sha256.
+        crate::TaskKind::ScheduleDownload {
+            file_type,
+            username,
+            password,
+            target_file_name,
+            time_windows,
+            ..
+        } => crate::TaskKind::ScheduleDownload {
+            file_id: Some(file_id),
+            file_type: or_file(file_type, &file.file_type),
+            url,
+            username,
+            password,
+            file_size,
+            target_file_name: or_file(target_file_name, &file.name),
+            time_windows,
         },
-        delay_seconds,
+        // SMM: no size / type arguments -> URL only.
+        crate::TaskKind::InstallDu {
+            username,
+            password,
+            uuid,
+            execution_env,
+            ..
+        } => crate::TaskKind::InstallDu {
+            file_id: Some(file_id),
+            url,
+            username,
+            password,
+            uuid,
+            execution_env,
+        },
+        crate::TaskKind::UpdateDu {
+            uuid,
+            username,
+            password,
+            version,
+            ..
+        } => crate::TaskKind::UpdateDu {
+            uuid,
+            file_id: Some(file_id),
+            url,
+            username,
+            password,
+            version,
+        },
+        other => other,
     })
 }
 

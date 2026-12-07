@@ -195,6 +195,7 @@ presets:
         store.clone(),
         UspConfig {
             mqtt: Some(mqtt("ctrl", CTRL_TOPIC)),
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: None,
@@ -267,8 +268,9 @@ presets:
     assert_eq!(log[0], IDENTITY_GET);
     // Subscription table read before the Controller adds its subscriptions.
     assert_eq!(log[1], "get Device.LocalAgent.Subscription.");
+    assert!(log[2].starts_with("get Device.LocalAgent.Controller."));
     assert_eq!(
-        log[2],
+        log[3],
         "set Device.LocalAgent.Controller.1.PeriodicNotifInterval=600"
     );
     // New Agent -> full read, after the preset (lower priority).
@@ -439,6 +441,7 @@ async fn controller_connects_to_an_agent_websocket_server() {
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: true,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: None,
@@ -504,6 +507,7 @@ async fn response_just_before_a_close_is_kept() {
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: true,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: None,
@@ -725,6 +729,7 @@ async fn usp_agent_over_the_embedded_stomp_broker() {
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: Some(dhonomos_usp_mtp::StompConfig {
@@ -902,6 +907,7 @@ async fn usp_admission_policy() {
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding: dhonomos_core::Onboarding {
                 mode: dhonomos_core::OnboardingMode::Preregistered,
@@ -1041,6 +1047,7 @@ async fn only_missing_subscriptions_are_added() {
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: Some(dhonomos_usp_mtp::StompConfig::default()),
@@ -1225,6 +1232,7 @@ async fn stomp_service_with_timeouts(
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: Some(dhonomos_usp_mtp::StompConfig::default()),
@@ -3177,6 +3185,7 @@ async fn websocket_service(
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: true,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: None,
@@ -3497,6 +3506,7 @@ async fn mqtt_broker_service(
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding,
             stomp: None,

@@ -149,3 +149,24 @@ pub(crate) fn mqtt_options(
         }
     })
 }
+
+/// [`mqtt_options`] for MQTT 3.1.1 (rumqttc root API).
+pub(crate) fn mqtt_options_v311(
+    client_id: String,
+    host: &str,
+    port: u16,
+    tls: Option<&MqttTls>,
+) -> Result<rumqttc::MqttOptions, MtpError> {
+    Ok(match tls {
+        None => rumqttc::MqttOptions::new(client_id, host, port),
+        Some(tls) => {
+            let path = start(tls, host, port).inspect_err(|e| {
+                tracing::error!(error = %e, "MQTT TLS bridge could not start; not connecting");
+            })?;
+            let mut opts =
+                rumqttc::MqttOptions::new(client_id, path.to_string_lossy().into_owned(), 0);
+            opts.set_transport(rumqttc::Transport::Unix);
+            opts
+        }
+    })
+}

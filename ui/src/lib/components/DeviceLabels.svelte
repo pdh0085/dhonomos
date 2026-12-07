@@ -2,6 +2,7 @@
 	import { api, type Device } from '$lib/api';
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import { m } from '$lib/messages';
+	import { can } from '$lib/roles';
 
 	let { device, onsaved }: { device: Device; onsaved: (d: Device) => void } = $props();
 
@@ -83,9 +84,12 @@
 					<div class="mt-0.5 font-mono text-xs break-all md:break-normal">{device.usp_ws_url}</div>
 				</div>
 			{/if}
-			<button onclick={start} class="py-2 text-xs text-teal-800 hover:underline md:py-0"
-				>{m.labels.edit}</button
-			>
+			<!-- Form opens only from this button -> operator+ gate here is enough. -->
+			{#if can('operator')}
+				<button onclick={start} class="py-2 text-xs text-teal-800 hover:underline md:py-0"
+					>{m.labels.edit}</button
+				>
+			{/if}
 		</div>
 	{:else}
 		<form onsubmit={save} class="space-y-3">

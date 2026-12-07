@@ -21,6 +21,8 @@
 //! | GET | `/api/v1/devices/{id}/credentials` | Credential kinds + usernames (no secrets) |
 //! | PUT/DELETE | `/api/v1/devices/{id}/credentials/{kind}` | Set or remove `acs_auth` / `connection_request`; `xmpp` (XMPP login): remove only |
 //! | POST/DELETE | `/api/v1/devices/{id}/mqtt-credentials` | Issue (rotate) or revoke the broker account of a USP Agent (US-17) |
+//! | POST | `/api/v1/mqtt/emqx/authn` | EMQX HTTP authentication of an MQTT login: Controller user or USP Agent broker account -> allow / deny / ignore (shared secret header, EMQX mode only; US-17) |
+//! | POST | `/api/v1/mqtt/emqx/authz` | EMQX HTTP authorization of a publish/subscribe by the topic rules of the account (shared secret header, EMQX mode only; US-17) |
 //! | POST | `/api/v1/devices/{id}/certificate` | Issue a USP Agent cert (from a CSR, or with a new key) (US-08) |
 //! | POST | `/api/v1/certificates/bundle` | Certs with new keys for many devices (by ID, EndpointID, OUI + serial number or filter) -> AES-256 encrypted zip (ADR-099) |
 //! | POST | `/api/v1/certificates/revoke` | Revoke an Agent cert by SHA-256 fingerprint; for a cert no device leads to any more |
@@ -50,7 +52,7 @@
 //! | GET | `/api/v1/devices/export.csv?<filters>`, `/api/v1/jobs/{id}/members.csv?state=`, `/api/v1/alarms/export.csv?state=` | CSV exports (NB-01) |
 //! | POST | `/api/v1/devices/attributes/import?dry_run=` | Device attributes from CSV (CO-13) |
 //! | GET | `/api/v1/stream?device_id=` | SSE: alarm changes + events of the device (NB-03) |
-//! | GET | `/api/v1/audit?limit=` | Audit trail of changes |
+//! | GET | `/api/v1/audit?limit=` | Audit trail of changes (admin: every record; others: own actions only) |
 //! | GET | `/api/v1/wireguard/summary` | WireGuard tunnel health: live members per state (connected, idle, stale, never, unknown), all + per network, + thresholds (operator) |
 //! | GET/POST | `/api/v1/wireguard/hubs`, GET/PATCH/DELETE `.../hubs/{id}` | WireGuard hubs (ADR-110; read: operator, change: admin) |
 //! | POST/DELETE | `/api/v1/wireguard/hubs/{id}/token` | Issue (shown once, replaces the old one) or revoke a hub token (admin) |
@@ -77,6 +79,7 @@
 mod alarm_rules;
 mod alarms;
 mod auth;
+mod broker_auth;
 mod bundle;
 mod client;
 mod enroll;
@@ -89,6 +92,7 @@ mod lifecycle;
 mod oidc;
 mod openapi;
 mod presets;
+mod privacy;
 mod ratelimit;
 mod schemas;
 mod series;
@@ -142,6 +146,10 @@ pub struct ApiConfig {
     pub secrets: Option<Arc<SecretBox>>,
     /// Issues broker accounts of USP Agents; `None` -> no `/mqtt-credentials` (US-17).
     pub broker: Option<BrokerAccess>,
+    /// Shared secret of the EMQX HTTP auth routes (`X-Dhonomos-Broker-Secret`).
+    /// `Some` = EMQX mode: `/mqtt/emqx/{authn,authz}` answer from `broker`.
+    /// `None`, or `broker` `None` -> both routes 404 (design 17).
+    pub emqx_auth_secret: Option<String>,
     /// Issues certs of USP Agents; `None` -> no `/certificate` (US-08).
     pub ca: Option<Arc<dhonomos_pki::Ca>>,
     /// Loaded provisioning presets, for list + dry run (CO-04).
@@ -160,6 +168,13 @@ pub struct ApiConfig {
     /// Session unused this many minutes -> ends; `<= 0` -> no idle limit (ADR-103).
     /// Can change at runtime.
     pub session_idle_minutes: dhonomos_core::Shared<i64>,
+    /// Active device without contact longer than this -> overdue (ADR-117). `<= 0` -> 1500.
+    /// Can change at runtime.
+    pub device_overdue_minutes: dhonomos_core::Shared<i64>,
+    /// Viewers see IP addresses masked (ADR-117). Can change at runtime.
+    pub viewer_mask_addresses: dhonomos_core::Shared<bool>,
+    /// Attribute keys whose values viewers do not see (ADR-117). Can change at runtime.
+    pub viewer_masked_attributes: dhonomos_core::Shared<Vec<String>>,
     /// Trusted reverse proxies (ADR-103). TCP peer inside one -> believe `X-Forwarded-For`,
     /// `Forwarded`, `X-Forwarded-Proto`, `X-Forwarded-Host` -> client address for limits and
     /// lockouts.
@@ -187,6 +202,9 @@ pub struct ApiConfig {
     pub server_settings: Arc<Vec<ServerSetting>>,
     /// Checks + applies runtime setting changes (`PUT /settings/server/{key}`).
     pub settings_hooks: SettingsHooks,
+    /// Four-eyes for jobs that change devices (ADR-116): no start at creation; creator may not
+    /// `start` or `approve` own job. Same actor string = same person.
+    pub job_four_eyes: bool,
 }
 
 pub use alarm_rules::AlarmRulesFile;
@@ -276,12 +294,69 @@ fn xmpp_jid(s: &AppState, d: &Device) -> Option<String> {
         .jid(&dhonomos_core::account_of(d.id))
 }
 
-fn device_json(s: &AppState, d: &Device) -> Value {
-    device_value(d, xmpp_jid(s, d))
+/// Upper bound of the overdue threshold: 100 years. Option has no upper bound -> keeps
+/// timestamp and interval math in range.
+const MAX_OVERDUE_MINUTES: i64 = 100 * 366 * 24 * 60;
+
+/// Effective overdue threshold in minutes (ADR-117): `<= 0` -> 1500 (25 h).
+pub(crate) fn overdue_minutes(s: &AppState) -> i64 {
+    match *s.config.device_overdue_minutes.get() {
+        m if m > 0 => m.min(MAX_OVERDUE_MINUTES),
+        _ => 1500,
+    }
 }
 
-/// Device as the API shows it; `xmpp_jid` = JID of its live XMPP session, if any.
-fn device_value(d: &Device, xmpp_jid: Option<String>) -> Value {
+/// Contact state of a device (ADR-117): `connected` (live XMPP session or connected USP
+/// Agent), else `never` / `overdue` (last contact `<=` now - threshold) / `on_time`.
+/// Any status; the UI decides what to show for retired devices.
+fn contact_state(
+    xmpp_live: bool,
+    usp_live: bool,
+    last_contact_at: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+    overdue_minutes: i64,
+) -> &'static str {
+    if xmpp_live || usp_live {
+        return "connected";
+    }
+    let Some(last) = last_contact_at else {
+        return "never";
+    };
+    // Cutoff not representable -> nothing is that old.
+    let cutoff = overdue_minutes
+        .checked_mul(60)
+        .map(time::Duration::seconds)
+        .and_then(|d| now.checked_sub(d));
+    match cutoff {
+        Some(c) if last <= c => "overdue",
+        _ => "on_time",
+    }
+}
+
+fn device_json(s: &AppState, d: &Device) -> Value {
+    let jid = xmpp_jid(s, d);
+    let usp_live = d.protocol == "usp"
+        && match (&s.config.usp, &d.endpoint_id) {
+            (Some(usp), Some(eid)) => usp.is_connected(eid),
+            _ => false,
+        };
+    let contact = contact_state(
+        jid.is_some(),
+        usp_live,
+        d.last_contact_at,
+        OffsetDateTime::now_utc(),
+        overdue_minutes(s),
+    );
+    let mut v = device_value(d, jid, contact);
+    if let Some(m) = auth::caller_mask() {
+        m.device(&mut v);
+    }
+    v
+}
+
+/// Device as the API shows it; `xmpp_jid` = JID of its live XMPP session, if any;
+/// `contact` from [`contact_state`].
+fn device_value(d: &Device, xmpp_jid: Option<String>, contact: &str) -> Value {
     json!({
         "id": d.id,
         "protocol": d.protocol,
@@ -311,6 +386,7 @@ fn device_value(d: &Device, xmpp_jid: Option<String>) -> Value {
         "last_wake_at": d.last_wake_at.map(ts),
         "last_wake_method": d.last_wake_method,
         "last_wake_outcome": d.last_wake_outcome,
+        "contact": contact,
     })
 }
 
@@ -371,9 +447,13 @@ pub(crate) fn clean_tags(tags: &[String]) -> Result<Vec<String>, ApiError> {
 }
 
 fn param_json(p: &StoredParam) -> Value {
+    let value = match auth::caller_mask() {
+        Some(m) => m.param_value(p.value.as_deref()),
+        None => p.value.clone(),
+    };
     json!({
         "path": p.path,
-        "value": p.value,
+        "value": value,
         "type": p.xsd_type,
         "writable": p.writable,
         "updated_at": ts(p.updated_at),
@@ -444,6 +524,10 @@ fn redact_url(url: &str) -> String {
 }
 
 fn task_json(t: &Task) -> Value {
+    let mut result = t.result.clone();
+    if let (Some(m), Some(r)) = (auth::caller_mask(), result.as_mut()) {
+        m.task_result(r);
+    }
     json!({
         "id": t.id,
         "device_id": t.device_id,
@@ -452,7 +536,7 @@ fn task_json(t: &Task) -> Value {
         "state": t.state.as_str(),
         "attempts": t.attempts,
         "max_attempts": t.max_attempts,
-        "result": t.result,
+        "result": result,
         "error": t.error,
         "created_at": ts(t.created_at),
         "priority": t.priority,
@@ -463,10 +547,14 @@ fn task_json(t: &Task) -> Value {
 }
 
 fn event_json(e: &Event) -> Value {
+    let mut detail = e.detail.clone();
+    if let Some(m) = auth::caller_mask() {
+        m.event_detail(&mut detail);
+    }
     json!({
         "id": e.id,
         "kind": e.kind,
-        "detail": e.detail,
+        "detail": detail,
         "occurred_at": ts(e.occurred_at),
     })
 }
@@ -596,6 +684,7 @@ struct AuditQuery {
     tag = "audit",
     operation_id = "list_audit",
     summary = "Audit trail of changes",
+    description = "Admins read every record; other callers read only their own actions.",
     params(AuditQuery),
     responses(
         (status = 200, description = "Audit records, newest first; for the next page pass the last `id` as `before`", body = schemas::AuditList),
@@ -604,6 +693,7 @@ struct AuditQuery {
 )]
 async fn list_audit(
     State(s): State<Arc<AppState>>,
+    axum::Extension(caller): axum::Extension<auth::Principal>,
     Query(q): Query<AuditQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let blank = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
@@ -623,8 +713,9 @@ async fn list_audit(
         before: q.before,
         since,
     };
-    // Scoped caller -> own actions only (other entries may be about devices outside the scope).
-    if auth::caller_scope()?.is_some() {
+    // ADR-117: below admin -> own records only (`?actor=` overridden). Scoped -> same
+    // (other entries may be about devices outside the scope).
+    if caller.role() < auth::Role::Admin || caller.scope().is_some() {
         filter.actor = auth::ACTOR.try_with(Clone::clone).ok();
     }
     let items = s
@@ -662,15 +753,11 @@ pub(crate) async fn download_file(
     s: &AppState,
     task: &dhonomos_core::TaskKind,
 ) -> Result<Option<dhonomos_store::StoredFile>, ApiError> {
-    let dhonomos_core::TaskKind::Download {
-        file_id: Some(file_id),
-        ..
-    } = task
-    else {
+    let Some(file_id) = task.file_id() else {
         return Ok(None);
     };
     Ok(s.store
-        .get_file(*file_id)
+        .get_file(file_id)
         .await?
         .filter(|f| f.tenant_id == s.config.tenant_id))
 }
@@ -1948,6 +2035,23 @@ async fn create_task(
     req.task
         .validate()
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
+    if device.protocol == "usp" && req.task.cwmp_only() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{} is only supported for CWMP devices", req.task.name()),
+        ));
+    }
+    if let dhonomos_core::TaskKind::CancelTransfer { task: target } = &req.task {
+        // Missing -> text with the ID (cancel_target_error has none to show).
+        let found = s.store.get_task(*target).await?;
+        let error = match &found {
+            None => Some(format!("task {target} not found")),
+            Some(_) => dhonomos_core::task::cancel_target_error(found.as_ref(), id),
+        };
+        if let Some(e) = error {
+            return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, e));
+        }
+    }
     if device.protocol == "cwmp"
         && let Err(e) = req
             .task
@@ -1962,6 +2066,8 @@ async fn create_task(
         ));
     }
     let (kind, mut payload) = req.task.to_row();
+    // Secret by name -> sealed even without the caller's flag (ADR-116).
+    dhonomos_core::secrets::mark_named_secrets(&mut payload);
     dhonomos_core::secrets::reject_ciphertext_input(&payload)
         .map_err(|e| ApiError(StatusCode::UNPROCESSABLE_ENTITY, e))?;
     if let Some(file) = download_file(&s, &req.task).await?
@@ -2258,6 +2364,7 @@ pub fn router(store: Store, config: ApiConfig) -> Router {
         .route_layer(middleware::from_fn(trace_request))
         .merge(auth::public_routes(state.clone()))
         .merge(wg_hub::hub_routes(state.clone()))
+        .merge(broker_auth::broker_routes(state.clone()))
         .with_state(state.clone());
     let metrics_route = Router::new()
         .route("/metrics", get(metrics))
@@ -2312,6 +2419,24 @@ async fn security_headers(mut resp: Response) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_state_connected_and_time_branches() {
+        let now = OffsetDateTime::now_utc();
+        let h2 = Some(now - time::Duration::hours(2));
+        // Live session wins over any last contact, also none or an old one.
+        assert_eq!(contact_state(true, false, None, now, 60), "connected");
+        assert_eq!(contact_state(false, true, h2, now, 60), "connected");
+        assert_eq!(contact_state(true, true, h2, now, 60), "connected");
+        assert_eq!(contact_state(false, false, None, now, 60), "never");
+        assert_eq!(contact_state(false, false, h2, now, 60), "overdue");
+        assert_eq!(contact_state(false, false, h2, now, 1500), "on_time");
+        assert_eq!(contact_state(false, false, Some(now), now, 60), "on_time");
+        // Boundary: exactly the threshold old -> overdue (same as the overview count).
+        assert_eq!(contact_state(false, false, h2, now, 120), "overdue");
+        // Huge threshold -> no overflow, nothing overdue.
+        assert_eq!(contact_state(false, false, h2, now, i64::MAX), "on_time");
+    }
 
     #[test]
     fn upload_urls_lose_their_signature_and_credentials() {

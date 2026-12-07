@@ -77,6 +77,17 @@ pub fn to_request(kind: &TaskKind, key: &str) -> Result<ReqType, String> {
                 input_args: input.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
             })
         }
+        TaskKind::RequestChallenge {
+            challenge,
+            expiration_seconds,
+        } => match challenge_instance(challenge)? {
+            Some(path) => request_challenge(&path, *expiration_seconds, key),
+            None => return Err("the challenge Alias was not resolved to a path".into()),
+        },
+        // Several requests -> `UspService::trust_task`, not one request.
+        TaskKind::ChallengeResponse { .. } | TaskKind::AddMyCertificate => {
+            return Err(format!("{} is not a single USP request", kind.name()));
+        }
         other => return Err(format!("{} is not supported for USP devices", other.name())),
     })
 }
@@ -94,6 +105,347 @@ fn split_param(path: &str) -> Result<(&str, &str), String> {
     match path.rfind('.') {
         Some(i) if i + 1 < path.len() => Ok((&path[..=i], &path[i + 1..])),
         _ => Err(format!("{path:?} is not a parameter path")),
+    }
+}
+
+/// Agent error code + message -> task failure text `"<code> <msg>"`.
+/// 7006 -> hint at the role the Agent gave us (design 18 sec. 3 item 3):
+/// Add/Set/Delete/Operate without permission -> 7006, else easy to misread as a bad path.
+pub fn failure_text(code: u32, msg: &str) -> String {
+    if code == 7006 {
+        format!("7006 permission denied by the device (check the Controller's role): {msg}")
+    } else {
+        format!("{code} {msg}")
+    }
+}
+
+/// Max entries kept per role list of [`trust_state`] (device answer = untrusted).
+const TRUST_MAX_ROLES: usize = 32;
+/// Max chars kept per role path / UntrustedRole value of [`trust_state`].
+const TRUST_MAX_PATH: usize = 256;
+
+/// First `max` chars of `s` (char boundary safe).
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// Role list param (`AssignedRole`, `InheritedRole`) -> trimmed, non-empty paths, capped.
+fn role_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .take(TRUST_MAX_ROLES)
+        .map(|r| clip(r, TRUST_MAX_PATH))
+        .collect()
+}
+
+/// Trust state of the Controller on the Agent (US-08, design 18 sec. 3 item 1).
+/// Input: Get of `Device.LocalAgent.Controller.`, `ControllerTrust.UntrustedRole`,
+/// `ControllerTrust.TOFUAllowed`.
+/// `known` = Controller entry with `EndpointID` = `controller_eid` found (1st by instance).
+/// `untrusted` = roles we got = only `UntrustedRole` (or none); `null` -> cannot judge
+/// (entry not readable, neither role param returned, or no UntrustedRole). Get hides unreadable paths (7026) -> unknown,
+/// not an error.
+pub fn trust_state(params: &[ParamUpdate], controller_eid: &str) -> Value {
+    const TRUST: &str = "Device.LocalAgent.ControllerTrust.";
+    let value = |path: &str| {
+        params
+            .iter()
+            .find(|p| p.path == path)
+            .and_then(|p| p.value.as_deref())
+    };
+    let entry = controller_entry(params, controller_eid);
+    // `None` = param not returned (role can hide single params) != empty list.
+    let roles = |name: &str| {
+        entry
+            .as_ref()
+            .and_then(|e| value(&format!("{e}{name}")))
+            .map(role_list)
+    };
+    let (assigned, inherited) = (roles("AssignedRole"), roles("InheritedRole"));
+    let roles_read = assigned.is_some() || inherited.is_some();
+    let (assigned, inherited) = (assigned.unwrap_or_default(), inherited.unwrap_or_default());
+    let untrusted_role = value(&format!("{TRUST}UntrustedRole"))
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| clip(r, TRUST_MAX_PATH));
+    let tofu_allowed = match value(&format!("{TRUST}TOFUAllowed")).map(str::trim) {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => None,
+    };
+    let known = entry.is_some();
+    // Role refs with or without trailing `.` -> same role.
+    let norm = |r: &str| r.trim_end_matches('.').to_owned();
+    // No role param returned -> roles unknown -> cannot judge.
+    let untrusted = match (&untrusted_role, known && roles_read) {
+        (Some(u), true) => {
+            let u = norm(u);
+            Some(assigned.iter().chain(&inherited).all(|r| norm(r) == u))
+        }
+        _ => None,
+    };
+    json!({
+        "assigned_role": assigned,
+        "inherited_role": inherited,
+        "untrusted_role": untrusted_role,
+        "tofu_allowed": tofu_allowed,
+        "untrusted": untrusted,
+        "known": known,
+    })
+}
+
+/// API limits on device attributes (`crates/api/src/lib.rs` `MAX_ATTRIBUTES`,
+/// `MAX_ATTRIBUTE_VALUE`). UI resends the whole map on each label save -> over a limit
+/// = 422 for the operator -> trust attributes stay inside both.
+const MAX_ATTRIBUTES: usize = 50;
+/// Max bytes per attribute value.
+const MAX_ATTRIBUTE_VALUE: usize = 256;
+
+/// [`trust_state`] -> device attribute patch, string -> string like all attributes
+/// (UI labels + PATCH /devices take strings only).
+/// `existing_keys` = attribute keys of the device now, without `usp_trust` +
+/// `usp_trust_roles`.
+/// `usp_trust` = `trusted` | `untrusted` | `unknown` (`untrusted` null).
+/// `usp_trust_roles` = AssignedRole + InheritedRole paths, no duplicates, `,`-joined,
+/// whole paths dropped from the end until <= 256 bytes; `""` when none.
+/// Room for 1 key only -> `usp_trust` + old `usp_trust_roles` removed (`null`).
+/// No room -> `None` = write nothing.
+pub fn trust_attributes(state: &Value, existing_keys: usize) -> Option<Value> {
+    let room = MAX_ATTRIBUTES.saturating_sub(existing_keys);
+    let trust = match state["untrusted"].as_bool() {
+        Some(true) => "untrusted",
+        Some(false) => "trusted",
+        None => "unknown",
+    };
+    match room {
+        0 => return None,
+        1 => return Some(json!({ "usp_trust": trust, "usp_trust_roles": null })),
+        _ => {}
+    }
+    let mut roles: Vec<&str> = Vec::new();
+    for key in ["assigned_role", "inherited_role"] {
+        for r in state[key].as_array().into_iter().flatten() {
+            if let Some(r) = r.as_str()
+                && !roles.contains(&r)
+            {
+                roles.push(r);
+            }
+        }
+    }
+    let mut joined = roles.join(",");
+    // Never cut a path: half a path = another path.
+    while joined.len() > MAX_ATTRIBUTE_VALUE && roles.pop().is_some() {
+        joined = roles.join(",");
+    }
+    Some(json!({ "usp_trust": trust, "usp_trust_roles": joined }))
+}
+
+/// Controller table of the Agent (trust state, AddMyCertificate).
+pub const CONTROLLER_TABLE: &str = "Device.LocalAgent.Controller.";
+/// Challenge table of the Agent (`request_challenge` by Alias).
+pub const CHALLENGE_TABLE: &str = "Device.LocalAgent.ControllerTrust.Challenge.";
+/// Max chars kept per string of a challenge result (device answer = untrusted).
+const MAX_CHALLENGE_TEXT: usize = 1024;
+
+/// Our entry in [`CONTROLLER_TABLE`] (`EndpointID` = `controller_eid`), from a Get of it.
+/// Lowest instance; numbers parsed -> "10" after "9".
+pub fn controller_entry(params: &[ParamUpdate], controller_eid: &str) -> Option<String> {
+    params
+        .iter()
+        .filter(|p| p.value.as_deref() == Some(controller_eid))
+        .filter_map(|p| {
+            let i = p
+                .path
+                .strip_prefix(CONTROLLER_TABLE)?
+                .strip_suffix(".EndpointID")?;
+            Some((i.parse::<u64>().ok()?, i))
+        })
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, i)| format!("{CONTROLLER_TABLE}{i}."))
+}
+
+/// `request_challenge` `challenge` -> `Some(instance path)`, `None` = Alias (look it up).
+/// `Device.` prefix -> must be `Challenge.<n>.` (trailing `.` optional), else `Err`.
+pub fn challenge_instance(challenge: &str) -> Result<Option<String>, String> {
+    let challenge = challenge.trim();
+    if !challenge.starts_with("Device.") {
+        return Ok(None);
+    }
+    match challenge
+        .strip_prefix(CHALLENGE_TABLE)
+        .map(|i| i.trim_end_matches('.'))
+    {
+        Some(i) if !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(Some(format!("{CHALLENGE_TABLE}{i}.")))
+        }
+        _ => Err(format!(
+            "{:?} is not a {CHALLENGE_TABLE}<n>. path",
+            clip(challenge, TRUST_MAX_PATH)
+        )),
+    }
+}
+
+/// Challenge instance with `Alias` = `alias`, from a Get of [`CHALLENGE_TABLE`].
+/// Lowest instance if the device has duplicates.
+pub fn challenge_by_alias(params: &[ParamUpdate], alias: &str) -> Result<String, String> {
+    params
+        .iter()
+        .filter(|p| p.value.as_deref() == Some(alias))
+        .filter_map(|p| {
+            let i = p
+                .path
+                .strip_prefix(CHALLENGE_TABLE)?
+                .strip_suffix(".Alias")?;
+            Some((i.parse::<u64>().ok()?, i))
+        })
+        .min_by_key(|(n, _)| *n)
+        .map(|(_, i)| format!("{CHALLENGE_TABLE}{i}."))
+        .ok_or_else(|| {
+            format!(
+                "challenge {} not found on the device",
+                clip(alias, TRUST_MAX_PATH)
+            )
+        })
+}
+
+/// `ControllerTrust.RequestChallenge()`; `challenge` = instance path.
+pub fn request_challenge(challenge: &str, expiration_seconds: Option<u32>, key: &str) -> ReqType {
+    let mut input = std::collections::HashMap::new();
+    input.insert("ChallengeRef".to_owned(), challenge.to_owned());
+    if let Some(s) = expiration_seconds {
+        input.insert("RequestExpiration".to_owned(), s.to_string());
+    }
+    trust_operate(
+        "Device.LocalAgent.ControllerTrust.RequestChallenge()",
+        input,
+        key,
+    )
+}
+
+/// `ControllerTrust.ChallengeResponse()`. `value` = secret -> never in errors/logs.
+pub fn challenge_response(challenge_id: &str, value: &str, key: &str) -> ReqType {
+    let input = [
+        ("ChallengeID".to_owned(), challenge_id.to_owned()),
+        ("Value".to_owned(), value.to_owned()),
+    ]
+    .into();
+    trust_operate(
+        "Device.LocalAgent.ControllerTrust.ChallengeResponse()",
+        input,
+        key,
+    )
+}
+
+/// `<controller>AddMyCertificate()`; `controller` = our entry ([`controller_entry`]),
+/// `certificate` = leaf PEM. No Alias input: device picks.
+pub fn add_my_certificate(controller: &str, certificate: &str, key: &str) -> ReqType {
+    let input = [("Certificate".to_owned(), certificate.to_owned())].into();
+    trust_operate(&format!("{controller}AddMyCertificate()"), input, key)
+}
+
+fn trust_operate(
+    command: &str,
+    input_args: std::collections::HashMap<String, String>,
+    key: &str,
+) -> ReqType {
+    ReqType::Operate(msg::Operate {
+        command: command.to_owned(),
+        command_key: key.into(),
+        send_resp: true,
+        input_args,
+    })
+}
+
+/// RequestChallenge output -> task result. `challenge` = instance path asked for.
+/// No ChallengeID -> nothing to answer -> `Err`. Every string capped.
+pub fn challenge_result(
+    output: &std::collections::HashMap<String, String>,
+    challenge: &str,
+) -> Result<Value, String> {
+    let get = |name: &str| {
+        clip(
+            output.get(name).map_or("", String::as_str),
+            MAX_CHALLENGE_TEXT,
+        )
+    };
+    let challenge_id = get("ChallengeID");
+    if challenge_id.is_empty() {
+        return Err("the device returned no ChallengeID".into());
+    }
+    Ok(json!({
+        "challenge_id": challenge_id,
+        "instruction": get("Instruction"),
+        "instruction_type": get("InstructionType"),
+        "value_type": get("ValueType"),
+        "challenge": clip(challenge, MAX_CHALLENGE_TEXT),
+    }))
+}
+
+/// Answer to one Operate of a `challenge_response` / `add_my_certificate` step.
+#[derive(Debug, PartialEq)]
+pub enum OperateAnswer {
+    /// Ran synchronously.
+    Done,
+    /// Runs asynchronously; `Device.LocalAgent.Request.<n>.` path, capped.
+    Pending(String),
+}
+
+/// OperateResp -> step outcome. CmdFailure -> [`failure_text`].
+pub fn operate_answer(resp: &msg::Response) -> Result<OperateAnswer, String> {
+    use msg::operate_resp::operation_result::OperationResp;
+    let Some(RespType::OperateResp(o)) = resp.resp_type.as_ref() else {
+        return Err("unexpected response to the Operate".into());
+    };
+    match o
+        .operation_results
+        .first()
+        .and_then(|r| r.operation_resp.as_ref())
+    {
+        Some(OperationResp::CmdFailure(f)) => Err(failure_text(f.err_code, &f.err_msg)),
+        Some(OperationResp::ReqObjPath(p)) => {
+            Ok(OperateAnswer::Pending(clip(p, MAX_CHALLENGE_TEXT)))
+        }
+        Some(OperationResp::ReqOutputArgs(_)) => Ok(OperateAnswer::Done),
+        None => Err("the device returned no operation result".into()),
+    }
+}
+
+/// `challenge_response` result after an accepted challenge.
+/// `certificate`: `None` = not asked; `Some(Err)` = AddMyCertificate failed (role still
+/// granted -> task succeeds). `trust` = [`trust_state`] read afterwards; `None` -> not
+/// readable -> `assigned_role` null.
+pub fn challenge_response_result(
+    certificate: Option<Result<String, String>>,
+    trust: Option<&Value>,
+) -> Value {
+    let assigned_role = trust.map_or(Value::Null, |t| t["assigned_role"].clone());
+    let mut out =
+        json!({ "accepted": true, "certificate_added": false, "assigned_role": assigned_role });
+    match certificate {
+        Some(Ok(_)) => out["certificate_added"] = true.into(),
+        Some(Err(e)) => out["certificate_error"] = clip(&e, MAX_CHALLENGE_TEXT).into(),
+        None => {}
+    }
+    out
+}
+
+/// `add_my_certificate` result. `controller` = our entry the certificate went to.
+pub fn add_my_certificate_result(controller: &str) -> Value {
+    json!({ "certificate_added": true, "controller": controller })
+}
+
+/// Async `challenge_response` / `add_my_certificate` done (OperationComplete, success).
+/// Async path skips the later steps: no AddMyCertificate after the challenge, no trust
+/// state read -> `certificate_added` false, `assigned_role` null.
+/// `obj_path` = object of the command (device answer -> capped).
+pub fn async_trust_result(kind: &TaskKind, obj_path: &str) -> Value {
+    match kind {
+        TaskKind::AddMyCertificate => {
+            add_my_certificate_result(&clip(obj_path, MAX_CHALLENGE_TEXT))
+        }
+        _ => challenge_response_result(None, None),
     }
 }
 
@@ -116,7 +468,7 @@ pub struct Applied {
 
 /// Interpret a response. `Err` = failure message for the task.
 pub fn apply(kind: &TaskKind, resp: &msg::Response) -> Result<Applied, String> {
-    let fail = |code: u32, msg: &str| Err(format!("{code} {msg}"));
+    let fail = |code: u32, msg: &str| Err(failure_text(code, msg));
     match resp.resp_type.as_ref() {
         Some(RespType::GetResp(g)) => {
             let mut params = Vec::new();
@@ -173,8 +525,10 @@ pub fn apply(kind: &TaskKind, resp: &msg::Response) -> Result<Applied, String> {
                         for inst in &f.updated_inst_failures {
                             for p in &inst.param_errs {
                                 msg.push_str(&format!(
-                                    " | {}{}: {} {}",
-                                    inst.affected_path, p.param, p.err_code, p.err_msg
+                                    " | {}{}: {}",
+                                    inst.affected_path,
+                                    p.param,
+                                    failure_text(p.err_code, &p.err_msg)
                                 ));
                             }
                         }
@@ -269,6 +623,14 @@ pub fn apply(kind: &TaskKind, resp: &msg::Response) -> Result<Applied, String> {
                         outputs.push(json!({ "command": r.executed_command, "request": p }));
                     }
                     Some(OperationResp::ReqOutputArgs(a)) => {
+                        if let TaskKind::RequestChallenge { challenge, .. } = kind {
+                            return challenge_result(&a.output_args, challenge).map(|result| {
+                                Applied {
+                                    result,
+                                    ..Applied::default()
+                                }
+                            });
+                        }
                         // Synchronous diagnostic -> normalize now (DG-01).
                         if let TaskKind::Diagnostic { test, .. } = kind {
                             let raw = a
@@ -367,6 +729,118 @@ pub fn firmware_download(bank: &str, kind: &TaskKind, key: &str) -> Result<ReqTy
     }
     Ok(ReqType::Operate(msg::Operate {
         command: format!("{bank}Download()"),
+        command_key: key.into(),
+        send_resp: true,
+        input_args: input,
+    }))
+}
+
+/// Deployment unit path for SMM update/uninstall (US-15).
+/// Input: Get of `Device.SoftwareModules.DeploymentUnit.`.
+/// Match `.UUID` (+ `.Version` when `version` non-empty); several -> lowest instance.
+pub fn deployment_unit(
+    params: &[ParamUpdate],
+    uuid: &str,
+    version: &str,
+) -> Result<String, String> {
+    const PREFIX: &str = "Device.SoftwareModules.DeploymentUnit.";
+    // Instance -> (UUID, Version) from `{PREFIX}{i}.UUID` / `{PREFIX}{i}.Version`.
+    let mut units: BTreeMap<u32, (Option<&str>, Option<&str>)> = BTreeMap::new();
+    for p in params {
+        let Some((i, leaf)) = p.path.strip_prefix(PREFIX).and_then(|r| r.split_once('.')) else {
+            continue;
+        };
+        let Ok(i) = i.parse::<u32>() else { continue };
+        let value = p.value.as_deref();
+        match leaf {
+            "UUID" => units.entry(i).or_default().0 = value,
+            "Version" => units.entry(i).or_default().1 = value,
+            _ => {}
+        }
+    }
+    // BTreeMap order -> instance order.
+    let hits: Vec<(u32, Option<&str>)> = units
+        .into_iter()
+        .filter(|(_, (u, v))| *u == Some(uuid) && (version.is_empty() || *v == Some(version)))
+        .map(|(i, (_, v))| (i, v))
+        .collect();
+    // No version + several units of the UUID -> refuse; a silent pick may hit the wrong one.
+    if version.is_empty() && hits.len() > 1 {
+        // Device-driven list -> cap the error text.
+        const SHOWN: usize = 10;
+        let mut versions: Vec<&str> = hits
+            .iter()
+            .take(SHOWN)
+            .map(|(_, v)| v.unwrap_or("?"))
+            .collect();
+        if hits.len() > SHOWN {
+            versions.push("...");
+        }
+        return Err(format!(
+            "deployment unit {uuid} has several versions ({}); give version",
+            versions.join(", ")
+        ));
+    }
+    // Version given and still several -> lowest instance.
+    hits.first()
+        .map(|(i, _)| format!("{PREFIX}{i}."))
+        .ok_or_else(|| format!("deployment unit {uuid} not found on the device"))
+}
+
+/// SMM Operate for `install_du` / `update_du` / `uninstall_du` (US-15).
+/// `du` = path from [`deployment_unit`]; required for update/uninstall, ignored for install.
+/// Optional inputs only when non-empty -> device defaults otherwise.
+pub fn du_request(kind: &TaskKind, du: Option<&str>, key: &str) -> Result<ReqType, String> {
+    let mut input = std::collections::HashMap::new();
+    let mut put = |name: &str, value: &str| {
+        if !value.is_empty() {
+            input.insert(name.to_owned(), value.to_owned());
+        }
+    };
+    let command = match kind {
+        TaskKind::InstallDu {
+            url,
+            username,
+            password,
+            uuid,
+            execution_env,
+            ..
+        } => {
+            if url.is_empty() {
+                return Err("the install has no URL".into());
+            }
+            put("URL", url);
+            put("UUID", uuid);
+            put("Username", username);
+            put("Password", password);
+            put("ExecutionEnvRef", execution_env);
+            "Device.SoftwareModules.InstallDU()".to_owned()
+        }
+        TaskKind::UpdateDu {
+            url,
+            username,
+            password,
+            ..
+        } => {
+            // Empty URL -> device re-fetches from its own source.
+            put("URL", url);
+            put("Username", username);
+            put("Password", password);
+            format!(
+                "{}Update()",
+                du.ok_or("no deployment unit path for the update")?
+            )
+        }
+        TaskKind::UninstallDu { .. } => {
+            format!(
+                "{}Uninstall()",
+                du.ok_or("no deployment unit path for the uninstall")?
+            )
+        }
+        other => return Err(format!("{} is not a deployment unit task", other.name())),
+    };
+    Ok(ReqType::Operate(msg::Operate {
+        command,
         command_key: key.into(),
         send_resp: true,
         input_args: input,
@@ -767,6 +1241,168 @@ mod tests {
             *file_type = "3 Vendor Configuration File".into();
         }
         assert!(firmware_download("x.", &cfg, "t").is_err());
+    }
+
+    fn du_params() -> Vec<ParamUpdate> {
+        let p = |path: &str, value: &str| ParamUpdate {
+            path: format!("Device.SoftwareModules.DeploymentUnit.{path}"),
+            value: Some(value.into()),
+            ..ParamUpdate::default()
+        };
+        vec![
+            p("10.UUID", "u-a"),
+            p("10.Version", "2.0"),
+            p("2.UUID", "u-b"),
+            p("2.Version", "1.0"),
+            p("3.UUID", "u-a"),
+            p("3.Version", "1.0"),
+            p("3.Name", "app"),
+        ]
+    }
+
+    #[test]
+    fn deployment_unit_found_by_uuid() {
+        assert_eq!(
+            deployment_unit(&du_params(), "u-b", "").as_deref(),
+            Ok("Device.SoftwareModules.DeploymentUnit.2.")
+        );
+    }
+
+    #[test]
+    fn deployment_unit_found_by_uuid_and_version() {
+        assert_eq!(
+            deployment_unit(&du_params(), "u-a", "2.0").as_deref(),
+            Ok("Device.SoftwareModules.DeploymentUnit.10.")
+        );
+        assert_eq!(
+            deployment_unit(&du_params(), "u-b", "2.0"),
+            Err("deployment unit u-b not found on the device".to_owned())
+        );
+    }
+
+    #[test]
+    fn deployment_unit_not_found() {
+        assert_eq!(
+            deployment_unit(&du_params(), "u-x", ""),
+            Err("deployment unit u-x not found on the device".to_owned())
+        );
+        assert!(deployment_unit(&[], "u-a", "").is_err(), "no units");
+    }
+
+    #[test]
+    fn deployment_unit_several_need_a_version() {
+        // 3 and 10 both u-a, no version -> refused, versions in numeric instance order.
+        assert_eq!(
+            deployment_unit(&du_params(), "u-a", ""),
+            Err("deployment unit u-a has several versions (1.0, 2.0); give version".to_owned())
+        );
+        // Same UUID + version twice (7 and 3) -> lowest instance.
+        let mut params = du_params();
+        for (leaf, value) in [("UUID", "u-a"), ("Version", "1.0")] {
+            params.push(ParamUpdate {
+                path: format!("Device.SoftwareModules.DeploymentUnit.7.{leaf}"),
+                value: Some(value.into()),
+                ..ParamUpdate::default()
+            });
+        }
+        assert_eq!(
+            deployment_unit(&params, "u-a", "1.0").as_deref(),
+            Ok("Device.SoftwareModules.DeploymentUnit.3.")
+        );
+    }
+
+    #[test]
+    fn deployment_unit_commands_carry_only_given_inputs() {
+        let op = |kind: &TaskKind, du: Option<&str>| match du_request(kind, du, "k") {
+            Ok(ReqType::Operate(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        let keys = |o: &msg::Operate| {
+            let mut k: Vec<String> = o.input_args.keys().cloned().collect();
+            k.sort();
+            k
+        };
+        let install = TaskKind::InstallDu {
+            file_id: None,
+            url: "http://f/app.ipk".into(),
+            username: String::new(),
+            password: String::new(),
+            uuid: String::new(),
+            execution_env: String::new(),
+        };
+        let o = op(&install, None);
+        assert_eq!(o.command, "Device.SoftwareModules.InstallDU()");
+        assert_eq!((o.command_key.as_str(), o.send_resp), ("k", true));
+        assert_eq!(keys(&o), ["URL"]);
+        let full = TaskKind::InstallDu {
+            file_id: None,
+            url: "http://f/app.ipk".into(),
+            username: "user".into(),
+            password: "invented".into(),
+            uuid: "u-a".into(),
+            execution_env: "Device.SoftwareModules.ExecEnv.1".into(),
+        };
+        let o = op(&full, None);
+        assert_eq!(
+            keys(&o),
+            ["ExecutionEnvRef", "Password", "URL", "UUID", "Username"]
+        );
+        assert_eq!(o.input_args["UUID"], "u-a");
+        let no_url = TaskKind::InstallDu {
+            file_id: None,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            uuid: String::new(),
+            execution_env: String::new(),
+        };
+        assert_eq!(
+            du_request(&no_url, None, "k").err().as_deref(),
+            Some("the install has no URL")
+        );
+
+        let du = "Device.SoftwareModules.DeploymentUnit.3.";
+        let update = TaskKind::UpdateDu {
+            uuid: "u-a".into(),
+            file_id: None,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            version: String::new(),
+        };
+        let o = op(&update, Some(du));
+        assert_eq!(
+            o.command,
+            "Device.SoftwareModules.DeploymentUnit.3.Update()"
+        );
+        assert!(o.input_args.is_empty(), "device's own source");
+        let update_url = TaskKind::UpdateDu {
+            uuid: "u-a".into(),
+            file_id: None,
+            url: "http://f/app2.ipk".into(),
+            username: "user".into(),
+            password: "invented".into(),
+            version: "1.0".into(),
+        };
+        assert_eq!(
+            keys(&op(&update_url, Some(du))),
+            ["Password", "URL", "Username"]
+        );
+        assert!(du_request(&update, None, "k").is_err(), "no path");
+
+        let uninstall = TaskKind::UninstallDu {
+            uuid: "u-a".into(),
+            version: String::new(),
+            execution_env: String::new(),
+        };
+        let o = op(&uninstall, Some(du));
+        assert_eq!(
+            o.command,
+            "Device.SoftwareModules.DeploymentUnit.3.Uninstall()"
+        );
+        assert!(o.input_args.is_empty());
+        assert!(du_request(&uninstall, None, "k").is_err(), "no path");
+        assert!(du_request(&TaskKind::Reboot, None, "k").is_err());
     }
 
     #[test]
@@ -1233,6 +1869,630 @@ mod tests {
                     "Device.Ethernet.InterfaceNumberOfEntries".to_owned(),
                 ]
             )]
+        );
+    }
+
+    const TRUST_CTRL: &str = "self::dhonomos-controller";
+    const TRUST_UNTRUSTED: &str = "Device.LocalAgent.ControllerTrust.Role.9";
+
+    fn trust_params(pairs: &[(&str, &str)]) -> Vec<ParamUpdate> {
+        pairs
+            .iter()
+            .map(|(path, value)| ParamUpdate {
+                path: (*path).to_owned(),
+                value: Some((*value).to_owned()),
+                ..ParamUpdate::default()
+            })
+            .collect()
+    }
+
+    /// Other Controller at 1, ours at 2 + Agent UntrustedRole / TOFUAllowed.
+    fn trust_read(assigned: &str, inherited: &str) -> Vec<ParamUpdate> {
+        trust_params(&[
+            ("Device.LocalAgent.Controller.1.EndpointID", "proto::other"),
+            (
+                "Device.LocalAgent.Controller.1.AssignedRole",
+                "Device.LocalAgent.ControllerTrust.Role.1",
+            ),
+            ("Device.LocalAgent.Controller.2.EndpointID", TRUST_CTRL),
+            ("Device.LocalAgent.Controller.2.AssignedRole", assigned),
+            ("Device.LocalAgent.Controller.2.InheritedRole", inherited),
+            (
+                "Device.LocalAgent.ControllerTrust.UntrustedRole",
+                TRUST_UNTRUSTED,
+            ),
+            ("Device.LocalAgent.ControllerTrust.TOFUAllowed", "true"),
+        ])
+    }
+
+    #[test]
+    fn trust_state_our_entry_found() {
+        let state = trust_state(
+            &trust_read(
+                "Device.LocalAgent.ControllerTrust.Role.2, Device.LocalAgent.ControllerTrust.Role.3.",
+                "",
+            ),
+            TRUST_CTRL,
+        );
+        assert_eq!(
+            state,
+            json!({
+                "assigned_role": [
+                    "Device.LocalAgent.ControllerTrust.Role.2",
+                    "Device.LocalAgent.ControllerTrust.Role.3.",
+                ],
+                "inherited_role": [],
+                "untrusted_role": TRUST_UNTRUSTED,
+                "tofu_allowed": true,
+                "untrusted": false,
+                "known": true,
+            })
+        );
+    }
+
+    #[test]
+    fn trust_state_our_entry_not_found() {
+        // Entry hidden (7026 -> absent) or no entry for our EID -> unknown, not untrusted.
+        let state = trust_state(&trust_read("", ""), "self::someone-else");
+        assert_eq!(state["known"], json!(false));
+        assert_eq!(state["untrusted"], Value::Null);
+        assert_eq!(state["assigned_role"], json!([]));
+        assert_eq!(state["untrusted_role"], json!(TRUST_UNTRUSTED));
+        let empty = trust_state(&[], TRUST_CTRL);
+        assert_eq!(
+            empty,
+            json!({
+                "assigned_role": [],
+                "inherited_role": [],
+                "untrusted_role": null,
+                "tofu_allowed": null,
+                "untrusted": null,
+                "known": false,
+            })
+        );
+    }
+
+    #[test]
+    fn trust_state_untrusted_only() {
+        // Trailing `.` on one side -> same role.
+        let state = trust_state(
+            &trust_read("Device.LocalAgent.ControllerTrust.Role.9.", ""),
+            TRUST_CTRL,
+        );
+        assert_eq!(state["untrusted"], json!(true));
+        assert_eq!(state["known"], json!(true));
+        // No role at all + UntrustedRole set -> untrusted.
+        let none = trust_state(&trust_read("", " "), TRUST_CTRL);
+        assert_eq!(none["untrusted"], json!(true));
+        assert_eq!(none["assigned_role"], json!([]));
+        // No UntrustedRole -> cannot judge.
+        let mut params = trust_read(TRUST_UNTRUSTED, "");
+        params.retain(|p| !p.path.ends_with("UntrustedRole"));
+        assert_eq!(trust_state(&params, TRUST_CTRL)["untrusted"], Value::Null);
+    }
+
+    #[test]
+    fn trust_state_role_params_hidden() {
+        // EndpointID readable, AssignedRole + InheritedRole hidden -> roles unknown.
+        let mut params = trust_read("", "");
+        params.retain(|p| !p.path.ends_with("AssignedRole") && !p.path.ends_with("InheritedRole"));
+        let state = trust_state(&params, TRUST_CTRL);
+        assert_eq!(state["known"], json!(true));
+        assert_eq!(state["untrusted"], Value::Null);
+        assert_eq!(state["assigned_role"], json!([]));
+        // Only InheritedRole returned (empty) -> enough to judge.
+        let mut params = trust_read("", "");
+        params.retain(|p| !p.path.ends_with("Controller.2.AssignedRole"));
+        assert_eq!(trust_state(&params, TRUST_CTRL)["untrusted"], json!(true));
+    }
+
+    #[test]
+    fn trust_attributes_are_strings() {
+        let attrs = |assigned: &str, inherited: &str| {
+            trust_attributes(
+                &trust_state(&trust_read(assigned, inherited), TRUST_CTRL),
+                3,
+            )
+        };
+        assert_eq!(
+            attrs(TRUST_UNTRUSTED, ""),
+            Some(json!({ "usp_trust": "untrusted", "usp_trust_roles": TRUST_UNTRUSTED }))
+        );
+        // Union, duplicates dropped, assigned first.
+        assert_eq!(
+            attrs("Device.A,Device.B", "Device.B,Device.C"),
+            Some(
+                json!({ "usp_trust": "trusted", "usp_trust_roles": "Device.A,Device.B,Device.C" })
+            )
+        );
+        assert_eq!(
+            trust_attributes(&trust_state(&[], TRUST_CTRL), 0),
+            Some(json!({ "usp_trust": "unknown", "usp_trust_roles": "" }))
+        );
+    }
+
+    #[test]
+    fn trust_attributes_roles_fit_256_bytes_whole_paths() {
+        // 2-byte chars -> bytes != chars. Each path 7 + 2x30 + 2 = 69 bytes.
+        let many: Vec<String> = (10..42)
+            .map(|i| format!("Device.{}{i}", "\u{e9}".repeat(30)))
+            .collect();
+        let Some(attrs) = trust_attributes(
+            &trust_state(&trust_read(&many.join(","), ""), TRUST_CTRL),
+            0,
+        ) else {
+            panic!("no attributes");
+        };
+        let roles = attrs["usp_trust_roles"].as_str().unwrap_or_default();
+        assert!(roles.len() <= 256, "{} bytes", roles.len());
+        // 3 whole paths fit (3x69 + 2 = 209), 4th would not.
+        assert_eq!(roles, many[..3].join(","));
+        assert!(
+            attrs
+                .as_object()
+                .is_some_and(|o| o.values().all(Value::is_string))
+        );
+        // Single path > 256 bytes -> dropped, not cut.
+        let huge = format!("Device.{}", "\u{e9}".repeat(200));
+        let one = trust_attributes(&trust_state(&trust_read(&huge, ""), TRUST_CTRL), 0);
+        assert_eq!(one.map(|a| a["usp_trust_roles"].clone()), Some(json!("")));
+    }
+
+    #[test]
+    fn trust_attributes_respect_the_50_key_limit() {
+        let state = trust_state(&trust_read(TRUST_UNTRUSTED, ""), TRUST_CTRL);
+        let both = trust_attributes(&state, 48);
+        assert_eq!(
+            both,
+            Some(json!({ "usp_trust": "untrusted", "usp_trust_roles": TRUST_UNTRUSTED }))
+        );
+        // Room for 1 -> only `usp_trust`, stale roles key removed.
+        assert_eq!(
+            trust_attributes(&state, 49),
+            Some(json!({ "usp_trust": "untrusted", "usp_trust_roles": null }))
+        );
+        assert_eq!(trust_attributes(&state, 50), None);
+        assert_eq!(trust_attributes(&state, 70), None);
+    }
+
+    #[test]
+    fn trust_state_assigned_plus_untrusted() {
+        let state = trust_state(
+            &trust_read(
+                "Device.LocalAgent.ControllerTrust.Role.9,Device.LocalAgent.ControllerTrust.Role.2",
+                "",
+            ),
+            TRUST_CTRL,
+        );
+        assert_eq!(state["untrusted"], json!(false));
+        assert_eq!(
+            state["assigned_role"],
+            json!([TRUST_UNTRUSTED, "Device.LocalAgent.ControllerTrust.Role.2"])
+        );
+    }
+
+    #[test]
+    fn trust_state_inherited_only() {
+        let state = trust_state(
+            &trust_read("", "Device.LocalAgent.ControllerTrust.Role.4"),
+            TRUST_CTRL,
+        );
+        assert_eq!(state["untrusted"], json!(false));
+        assert_eq!(state["assigned_role"], json!([]));
+        assert_eq!(
+            state["inherited_role"],
+            json!(["Device.LocalAgent.ControllerTrust.Role.4"])
+        );
+        // TOFUAllowed "0" -> false, junk -> null.
+        let mut params = trust_read("", "");
+        params
+            .iter_mut()
+            .filter(|p| p.path.ends_with("TOFUAllowed"))
+            .for_each(|p| p.value = Some("0".into()));
+        assert_eq!(
+            trust_state(&params, TRUST_CTRL)["tofu_allowed"],
+            json!(false)
+        );
+        params
+            .iter_mut()
+            .filter(|p| p.path.ends_with("TOFUAllowed"))
+            .for_each(|p| p.value = Some("maybe".into()));
+        assert_eq!(
+            trust_state(&params, TRUST_CTRL)["tofu_allowed"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn trust_state_caps() {
+        // Multi-byte chars -> cut on a char boundary, no panic.
+        let long = format!("Device.{}", "\u{e9}".repeat(400));
+        let many: Vec<String> = (0..100)
+            .map(|i| format!("Device.LocalAgent.ControllerTrust.Role.{i}"))
+            .collect();
+        let mut params = trust_read(&many.join(","), &long);
+        params
+            .iter_mut()
+            .filter(|p| p.path.ends_with("UntrustedRole"))
+            .for_each(|p| p.value = Some(long.clone()));
+        let state = trust_state(&params, TRUST_CTRL);
+        let assigned = state["assigned_role"].as_array().map(Vec::len);
+        assert_eq!(assigned, Some(32));
+        let inherited = state["inherited_role"][0].as_str().unwrap_or_default();
+        assert_eq!(inherited.chars().count(), 256);
+        let untrusted = state["untrusted_role"].as_str().unwrap_or_default();
+        assert_eq!(untrusted.chars().count(), 256);
+        // Lowest instance wins, numeric order ("10" after "2").
+        let twice = trust_params(&[
+            ("Device.LocalAgent.Controller.10.EndpointID", TRUST_CTRL),
+            ("Device.LocalAgent.Controller.10.AssignedRole", "Device.A"),
+            ("Device.LocalAgent.Controller.2.EndpointID", TRUST_CTRL),
+            ("Device.LocalAgent.Controller.2.AssignedRole", "Device.B"),
+        ]);
+        assert_eq!(
+            trust_state(&twice, TRUST_CTRL)["assigned_role"],
+            json!(["Device.B"])
+        );
+    }
+
+    #[test]
+    fn trust_permission_denied_text_for_7006() {
+        use msg::operate_resp::operation_result::{CommandFailure, OperationResp};
+        use msg::set_resp::updated_object_result::{OperationStatus, operation_status};
+        assert_eq!(
+            failure_text(7006, "no"),
+            "7006 permission denied by the device (check the Controller's role): no"
+        );
+        assert_eq!(failure_text(7022, "busy"), "7022 busy");
+        let op = msg::Response {
+            resp_type: Some(RespType::OperateResp(msg::OperateResp {
+                operation_results: vec![msg::operate_resp::OperationResult {
+                    executed_command: "Device.Reboot()".into(),
+                    operation_resp: Some(OperationResp::CmdFailure(CommandFailure {
+                        err_code: 7006,
+                        err_msg: "Permission denied".into(),
+                    })),
+                }],
+            })),
+        };
+        assert_eq!(
+            apply(&TaskKind::Reboot, &op),
+            Err(
+                "7006 permission denied by the device (check the Controller's role): Permission denied"
+                    .into()
+            )
+        );
+        // Set: top-level code + nested param errors.
+        let set = msg::Response {
+            resp_type: Some(RespType::SetResp(msg::SetResp {
+                updated_obj_results: vec![msg::set_resp::UpdatedObjectResult {
+                    requested_path: "Device.WiFi.SSID.1.".into(),
+                    oper_status: Some(OperationStatus {
+                        oper_status: Some(operation_status::OperStatus::OperFailure(
+                            operation_status::OperationFailure {
+                                err_code: 7004,
+                                err_msg: "failed".into(),
+                                updated_inst_failures: vec![
+                                    msg::set_resp::UpdatedInstanceFailure {
+                                        affected_path: "Device.WiFi.SSID.1.".into(),
+                                        param_errs: vec![msg::set_resp::ParameterError {
+                                            param: "SSID".into(),
+                                            err_code: 7006,
+                                            err_msg: "denied".into(),
+                                        }],
+                                    },
+                                ],
+                            },
+                        )),
+                    }),
+                }],
+            })),
+        };
+        assert_eq!(
+            apply(&TaskKind::SetParameterValues { values: vec![] }, &set),
+            Err("7004 failed | Device.WiFi.SSID.1.SSID: 7006 permission denied by the device (check the Controller's role): denied".into())
+        );
+    }
+
+    fn challenge_params(pairs: &[(&str, &str)]) -> Vec<ParamUpdate> {
+        pairs
+            .iter()
+            .map(|(path, value)| ParamUpdate {
+                path: (*path).into(),
+                value: Some((*value).into()),
+                ..ParamUpdate::default()
+            })
+            .collect()
+    }
+
+    fn challenge_operate(req: ReqType) -> msg::Operate {
+        match req {
+            ReqType::Operate(o) => o,
+            other => panic!("not an Operate: {other:?}"),
+        }
+    }
+
+    fn challenge_reply(r: msg::operate_resp::operation_result::OperationResp) -> msg::Response {
+        msg::Response {
+            resp_type: Some(RespType::OperateResp(msg::OperateResp {
+                operation_results: vec![msg::operate_resp::OperationResult {
+                    executed_command: "Device.LocalAgent.ControllerTrust.RequestChallenge()".into(),
+                    operation_resp: Some(r),
+                }],
+            })),
+        }
+    }
+
+    #[test]
+    fn challenge_reference_path_or_alias() {
+        let one = Some("Device.LocalAgent.ControllerTrust.Challenge.1.".to_owned());
+        assert_eq!(
+            challenge_instance("Device.LocalAgent.ControllerTrust.Challenge.1."),
+            Ok(one.clone())
+        );
+        assert_eq!(
+            challenge_instance(" Device.LocalAgent.ControllerTrust.Challenge.1"),
+            Ok(one)
+        );
+        assert_eq!(challenge_instance("pin"), Ok(None));
+        assert!(challenge_instance("Device.LocalAgent.ControllerTrust.Challenge.").is_err());
+        assert!(challenge_instance("Device.LocalAgent.ControllerTrust.Challenge.x.").is_err());
+        assert!(challenge_instance("Device.LocalAgent.Controller.1.").is_err());
+        let params = challenge_params(&[
+            (
+                "Device.LocalAgent.ControllerTrust.Challenge.10.Alias",
+                "pin",
+            ),
+            ("Device.LocalAgent.ControllerTrust.Challenge.9.Alias", "pin"),
+            (
+                "Device.LocalAgent.ControllerTrust.Challenge.2.Alias",
+                "other",
+            ),
+            (
+                "Device.LocalAgent.ControllerTrust.Challenge.3.Description",
+                "pin",
+            ),
+        ]);
+        assert_eq!(
+            challenge_by_alias(&params, "pin"),
+            Ok("Device.LocalAgent.ControllerTrust.Challenge.9.".into())
+        );
+        assert_eq!(
+            challenge_by_alias(&params, "nope"),
+            Err("challenge nope not found on the device".into())
+        );
+        // Alias = request_challenge payload -> to_request only takes a resolved path.
+        let alias = TaskKind::RequestChallenge {
+            challenge: "pin".into(),
+            expiration_seconds: None,
+        };
+        assert!(to_request(&alias, "k").is_err());
+    }
+
+    #[test]
+    fn challenge_operates_carry_only_their_inputs() {
+        let kind = TaskKind::RequestChallenge {
+            challenge: "Device.LocalAgent.ControllerTrust.Challenge.2.".into(),
+            expiration_seconds: Some(120),
+        };
+        let o = challenge_operate(to_request(&kind, "t").unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(
+            o.command,
+            "Device.LocalAgent.ControllerTrust.RequestChallenge()"
+        );
+        assert_eq!((o.command_key.as_str(), o.send_resp), ("t", true));
+        assert_eq!(
+            o.input_args,
+            [
+                (
+                    "ChallengeRef".to_owned(),
+                    "Device.LocalAgent.ControllerTrust.Challenge.2.".to_owned()
+                ),
+                ("RequestExpiration".to_owned(), "120".to_owned()),
+            ]
+            .into()
+        );
+        let o = challenge_operate(request_challenge(
+            "Device.LocalAgent.ControllerTrust.Challenge.2.",
+            None,
+            "t",
+        ));
+        assert_eq!(o.input_args.len(), 1);
+        let o = challenge_operate(challenge_response("c1", "4711", "t"));
+        assert_eq!(
+            o.command,
+            "Device.LocalAgent.ControllerTrust.ChallengeResponse()"
+        );
+        assert_eq!(
+            o.input_args,
+            [
+                ("ChallengeID".to_owned(), "c1".to_owned()),
+                ("Value".to_owned(), "4711".to_owned())
+            ]
+            .into()
+        );
+        assert!(o.send_resp);
+        let o = challenge_operate(add_my_certificate(
+            "Device.LocalAgent.Controller.3.",
+            "PEM",
+            "t",
+        ));
+        assert_eq!(
+            o.command,
+            "Device.LocalAgent.Controller.3.AddMyCertificate()"
+        );
+        assert_eq!(
+            o.input_args,
+            [("Certificate".to_owned(), "PEM".to_owned())].into()
+        );
+        assert!(o.send_resp);
+        for kind in [
+            TaskKind::ChallengeResponse {
+                challenge_id: "c1".into(),
+                value: "4711".into(),
+                add_my_certificate: true,
+            },
+            TaskKind::AddMyCertificate,
+        ] {
+            assert!(to_request(&kind, "t").is_err());
+        }
+    }
+
+    #[test]
+    fn challenge_controller_entry_by_endpoint_id() {
+        let params = challenge_params(&[
+            ("Device.LocalAgent.Controller.10.EndpointID", "proto::ctrl"),
+            ("Device.LocalAgent.Controller.4.EndpointID", "proto::ctrl"),
+            ("Device.LocalAgent.Controller.1.EndpointID", "proto::other"),
+            ("Device.LocalAgent.Controller.2.Alias", "proto::ctrl"),
+        ]);
+        assert_eq!(
+            controller_entry(&params, "proto::ctrl"),
+            Some("Device.LocalAgent.Controller.4.".into())
+        );
+        assert_eq!(controller_entry(&params, "proto::none"), None);
+    }
+
+    #[test]
+    fn challenge_result_maps_and_caps_outputs() {
+        use msg::operate_resp::operation_result::{CommandFailure, OperationResp, OutputArgs};
+        let kind = TaskKind::RequestChallenge {
+            challenge: "Device.LocalAgent.ControllerTrust.Challenge.1.".into(),
+            expiration_seconds: None,
+        };
+        let long = "x".repeat(5000);
+        let out = |pairs: &[(&str, &str)]| {
+            OperationResp::ReqOutputArgs(OutputArgs {
+                output_args: pairs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            })
+        };
+        let Ok(ok) = apply(
+            &kind,
+            &challenge_reply(out(&[
+                ("ChallengeID", "c1"),
+                ("Instruction", &long),
+                ("InstructionType", "text/plain"),
+                ("ValueType", "text/plain"),
+            ])),
+        ) else {
+            panic!()
+        };
+        assert!(!ok.pending);
+        assert_eq!(ok.result["challenge_id"], "c1");
+        assert_eq!(ok.result["instruction"].as_str().map(str::len), Some(1024));
+        assert_eq!(ok.result["instruction_type"], "text/plain");
+        assert_eq!(ok.result["value_type"], "text/plain");
+        assert_eq!(
+            ok.result["challenge"],
+            "Device.LocalAgent.ControllerTrust.Challenge.1."
+        );
+        // Multi-byte chars -> cap counts chars, never splits one.
+        let wide = "\u{00e9}".repeat(2000);
+        let Ok(r) = challenge_result(&[("ChallengeID".to_owned(), wide)].into(), "c") else {
+            panic!()
+        };
+        assert_eq!(
+            r["challenge_id"].as_str().map(|s| s.chars().count()),
+            Some(1024)
+        );
+        assert_eq!(
+            apply(&kind, &challenge_reply(out(&[("Instruction", "x")]))),
+            Err("the device returned no ChallengeID".into())
+        );
+        let denied = challenge_reply(OperationResp::CmdFailure(CommandFailure {
+            err_code: 7006,
+            err_msg: "no".into(),
+        }));
+        assert_eq!(
+            apply(&kind, &denied),
+            Err("7006 permission denied by the device (check the Controller's role): no".into())
+        );
+        let started = challenge_reply(OperationResp::ReqObjPath(
+            "Device.LocalAgent.Request.1.".into(),
+        ));
+        assert!(apply(&kind, &started).is_ok_and(|a| a.pending));
+    }
+
+    #[test]
+    fn challenge_step_answers() {
+        use msg::operate_resp::operation_result::{CommandFailure, OperationResp, OutputArgs};
+        assert_eq!(
+            operate_answer(&challenge_reply(OperationResp::ReqOutputArgs(
+                OutputArgs::default()
+            ))),
+            Ok(OperateAnswer::Done)
+        );
+        assert_eq!(
+            operate_answer(&challenge_reply(OperationResp::ReqObjPath(
+                "Device.LocalAgent.Request.2.".into()
+            ))),
+            Ok(OperateAnswer::Pending(
+                "Device.LocalAgent.Request.2.".into()
+            ))
+        );
+        assert_eq!(
+            operate_answer(&challenge_reply(OperationResp::CmdFailure(
+                CommandFailure {
+                    err_code: 7004,
+                    err_msg: "wrong value".into(),
+                }
+            ))),
+            Err("7004 wrong value".into())
+        );
+        assert!(operate_answer(&msg::Response::default()).is_err());
+        let empty = msg::Response {
+            resp_type: Some(RespType::OperateResp(msg::OperateResp::default())),
+        };
+        assert!(operate_answer(&empty).is_err());
+    }
+
+    #[test]
+    fn challenge_response_results() {
+        let trust = json!({ "assigned_role": ["Device.LocalAgent.ControllerTrust.Role.1."] });
+        assert_eq!(
+            challenge_response_result(
+                Some(Ok("Device.LocalAgent.Controller.1.".into())),
+                Some(&trust)
+            ),
+            json!({
+                "accepted": true,
+                "certificate_added": true,
+                "assigned_role": ["Device.LocalAgent.ControllerTrust.Role.1."],
+            })
+        );
+        assert_eq!(
+            challenge_response_result(None, None),
+            json!({ "accepted": true, "certificate_added": false, "assigned_role": null })
+        );
+        let failed = challenge_response_result(Some(Err("y".repeat(3000))), Some(&trust));
+        assert_eq!(failed["accepted"], true);
+        assert_eq!(failed["certificate_added"], false);
+        assert_eq!(
+            failed["certificate_error"].as_str().map(str::len),
+            Some(1024)
+        );
+        assert_eq!(
+            async_trust_result(
+                &TaskKind::AddMyCertificate,
+                "Device.LocalAgent.Controller.2."
+            ),
+            add_my_certificate_result("Device.LocalAgent.Controller.2.")
+        );
+        let response = TaskKind::ChallengeResponse {
+            challenge_id: "c1".into(),
+            value: "4711".into(),
+            add_my_certificate: true,
+        };
+        assert_eq!(
+            async_trust_result(&response, "Device.LocalAgent.ControllerTrust."),
+            challenge_response_result(None, None)
+        );
+        assert_eq!(
+            add_my_certificate_result("Device.LocalAgent.Controller.2."),
+            json!({ "certificate_added": true, "controller": "Device.LocalAgent.Controller.2." })
         );
     }
 }

@@ -8,6 +8,9 @@
 
 	let { children } = $props();
 	let activeAlarms = $state(0);
+	let alarmsCapped = $state(false);
+	const ALARM_LIMIT = 500;
+	const badgeText = $derived(alarmsCapped ? `${ALARM_LIMIT}+` : String(activeAlarms));
 	const me = $derived(session.me);
 	// Admin with required 2FA not set up yet -> server answers only the setup -> page shows only that.
 	const enrolling = $derived(!!me?.totp_required && !me?.totp_enabled);
@@ -66,7 +69,11 @@
 		const poll = () =>
 			api
 				.alarms('active')
-				.then((r) => (activeAlarms = Object.values(r.active).reduce((a, b) => a + b, 0)))
+				.then((r) => {
+					// Badge = active + not acked -> Ack drops it. Server caps items at 500 -> "500+".
+					activeAlarms = r.items.filter((a) => a.acked_at === null).length;
+					alarmsCapped = r.items.length >= ALARM_LIMIT;
+				})
 				.catch(() => {});
 		poll();
 		const timer = setInterval(poll, 30000);
@@ -94,10 +101,11 @@
 				{m.appName}
 			</a>
 			<div class="ml-auto flex items-center gap-2">
-				{#if activeAlarms > 0 && !enrolling}<a
+				{#if (activeAlarms > 0 || alarmsCapped) && !enrolling}<a
 						href="/alarms"
 						aria-label={m.nav.alarms}
-						class="rounded-full bg-red-600 px-2 py-0.5 text-xs text-white">{activeAlarms}</a
+						title={m.nav.unackedTitle}
+						class="rounded-full bg-red-600 px-2 py-0.5 text-xs text-white">{badgeText}</a
 					>{/if}
 				<button
 					type="button"
@@ -180,9 +188,10 @@
 				<a href="/jobs" class="ml-4 text-slate-600 hover:text-slate-900">{m.nav.jobs}</a>
 				<a href="/presets" class="ml-4 text-slate-600 hover:text-slate-900">{m.nav.presets}</a>
 				<a href="/alarms" class="ml-4 text-slate-600 hover:text-slate-900"
-					>{m.nav.alarms}{#if activeAlarms > 0}<span
+					>{m.nav.alarms}{#if activeAlarms > 0 || alarmsCapped}<span
+							title={m.nav.unackedTitle}
 							class="ml-1 rounded-full bg-red-600 px-1.5 py-0.5 text-xs text-white"
-							>{activeAlarms}</span
+							>{badgeText}</span
 						>{/if}</a
 				>
 				{#if me && me.role !== 'viewer'}<a

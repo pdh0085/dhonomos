@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use dhonomos_usp_mtp::dynsec::CONTROLLER_ROLE;
-use dhonomos_usp_mtp::{Dynsec, DynsecConfig, DynsecError, MqttConfig, MqttMtp};
+use dhonomos_usp_mtp::{Dynsec, DynsecConfig, DynsecError, MqttConfig, MqttMtp, MqttVersion};
 use rumqttc::v5::mqttbytes::v5::Packet;
 use rumqttc::v5::{AsyncClient, Event, MqttOptions};
 use serde_json::json;
@@ -171,4 +171,101 @@ async fn agents_get_their_own_account_and_topic() {
     dynsec.delete_agent(AGENT).await.unwrap();
     dynsec.delete_agent(AGENT).await.unwrap();
     assert!(!can_connect(port, AGENT, "agent-pw-2").await, "deleted");
+}
+
+/// MQTT 3.1.1 topic shapes (`<C>/#`, `<C>/<EID>/reply-to=..`, `<prefix><EID>/#`) pass the
+/// dynsec roles; another Agent's subtree stays closed (design 16 sec. 5).
+#[tokio::test]
+async fn dynsec_roles_carry_mqtt_3_1_1_records() {
+    let broker = GenericImage::new("eclipse-mosquitto", "2")
+        .with_exposed_port(1883.tcp())
+        .with_wait_for(WaitFor::message_on_stderr("running"))
+        .with_entrypoint("sh")
+        .with_cmd(["-c", SETUP])
+        .start()
+        .await
+        .unwrap();
+    let port = broker.get_host_port_ipv4(1883).await.unwrap();
+    let dynsec = Dynsec::start(DynsecConfig {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: "dhonomos-admin".into(),
+        username: "admin".into(),
+        password: "admin-pw".into(),
+        timeout: Duration::from_secs(5),
+        tls: None,
+    });
+    let made = dynsec
+        .exec(vec![
+            json!({ "command": "createClient", "username": "ctrl", "password": "ctrl-pw" }),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(made[0].error, None);
+    dynsec
+        .ensure_roles(CTRL_TOPIC, "usp/agent/", Some("ctrl"))
+        .await
+        .unwrap();
+    dynsec.upsert_agent(AGENT, "agent-pw").await.unwrap();
+
+    let cfg = |id: &str, user: &str, pw: &str, topic: &str| MqttConfig {
+        host: "127.0.0.1".into(),
+        port,
+        client_id: id.into(),
+        credentials: Some((user.into(), pw.into())),
+        controller_topic: topic.into(),
+        keep_alive: Duration::from_secs(30),
+        tls: None,
+    };
+    let agent_topic = format!("usp/agent/{AGENT}");
+    let (controller, mut c_rx) = MqttMtp::start_with(
+        cfg("ctrl", "ctrl", "ctrl-pw", CTRL_TOPIC),
+        MqttVersion::V311,
+    );
+    // Agent side subscribes `<agent topic>/#`.
+    let (agent, mut a_rx) = MqttMtp::start_with(
+        cfg("agent", AGENT, "agent-pw", &agent_topic),
+        MqttVersion::V311,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // Agent -> `<C>/<EID>/reply-to=usp%2Fagent%2F<EID>`.
+    agent
+        .send(&format!("{CTRL_TOPIC}/{AGENT}"), b"to controller".to_vec())
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), c_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got.payload[..], b"to controller");
+    assert_eq!(got.sender.as_deref(), Some(AGENT));
+    assert_eq!(got.reply_to.as_deref(), Some(agent_topic.as_str()));
+
+    // Another Agent's subtree and the shared topic: refused by the broker.
+    let _ = agent
+        .send(
+            &format!("{CTRL_TOPIC}/os::someone-else"),
+            b"posing".to_vec(),
+        )
+        .await;
+    let _ = agent.send(CTRL_TOPIC, b"shared".to_vec()).await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), c_rx.recv())
+            .await
+            .is_err(),
+        "the broker let a 3.1.1 Agent publish outside its own topic"
+    );
+
+    // Controller -> `<agent topic>/reply-to=<enc C>`.
+    controller
+        .send(&agent_topic, b"to agent".to_vec())
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), a_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&got.payload[..], b"to agent");
+    assert_eq!(got.reply_to.as_deref(), Some(CTRL_TOPIC));
 }

@@ -21,7 +21,19 @@
 		}
 	}
 
+	// Alarm rules: all roles (GET). null = not loaded or failed -> alarm card as before.
+	let ruleCount = $state<number | null>(null);
+
+	async function loadRules() {
+		try {
+			ruleCount = (await api.alarmRules()).length;
+		} catch {
+			// Keep last count; failure only drops the no-rules warning on first load.
+		}
+	}
+
 	async function load() {
+		loadRules();
 		if (showWg) loadWg();
 		try {
 			o = await api.overview();
@@ -33,6 +45,21 @@
 
 	// Device lists behind the figures (filter fields `wg_handshake`, `wg_member`).
 	const deviceList = (filter: string) => `/?filter=${encodeURIComponent(filter)}`;
+	// Contact card links. Overview counts active devices only -> `status = active` so list
+	// totals match the figures (the list shows quarantined too). `last_contact > Nm` also
+	// matches never-contacted devices -> Overdue needs `last_contact exists`.
+	const contactLinks = (n: number) => ({
+		on_time: deviceList(`status = active and last_contact < ${n}m`),
+		overdue: deviceList(`status = active and last_contact > ${n}m and last_contact exists`),
+		never: deviceList('status = active and not last_contact exists')
+	});
+	const contactColor = {
+		on_time: 'text-emerald-700',
+		overdue: 'text-amber-700',
+		never: 'text-slate-700'
+	};
+	// 1500 -> "25 h"; 90 -> "90 min".
+	const thresholdText = (n: number) => (n % 60 === 0 ? `${n / 60} h` : `${n} min`);
 	const wgLinks: Partial<Record<WgState, { href: string; title: string }>> = {
 		stale: { href: deviceList('wg_handshake > 15m'), title: m.overview.wgStaleLink },
 		never: {
@@ -87,9 +114,12 @@
 			<div class="text-sm text-slate-500">{m.overview.active}</div>
 			<div class="mt-1 text-3xl font-semibold tabular-nums">{o.active.toLocaleString()}</div>
 			<div class="mt-1 text-xs text-slate-500">
-				{Object.entries(o.by_protocol)
-					.map(([p, n]) => `${p.toUpperCase()} ${n.toLocaleString()}`)
-					.join(' · ')}
+				<!-- by_protocol counts every status -> labelled so it is not read as a split of Active. -->
+				{m.overview.byProtocolAll(
+					Object.entries(o.by_protocol)
+						.map(([p, n]) => `${p.toUpperCase()} ${n.toLocaleString()}`)
+						.join(' · ')
+				)}
 			</div>
 		</div>
 		<div class="{card} md:col-span-2">
@@ -108,7 +138,13 @@
 		</div>
 		<div class={card}>
 			<div class="text-sm text-slate-500">{m.overview.alarms}</div>
-			{#if Object.keys(o.alarms).length === 0}
+			{#if ruleCount === 0}
+				<!-- 0 rules -> nothing can raise an alarm -> green "None" would mislead. -->
+				<div class="mt-1 text-3xl font-semibold text-amber-700">{m.overview.noRules}</div>
+				<a href="/alarms" class="mt-1 block text-sm text-teal-700 hover:underline"
+					>{m.overview.noRulesHint}</a
+				>
+			{:else if Object.keys(o.alarms).length === 0}
 				<div class="mt-1 text-3xl font-semibold text-emerald-700">{m.overview.noAlarms}</div>
 			{:else}
 				<a href="/alarms" class="mt-1 block">
@@ -122,6 +158,31 @@
 			{/if}
 		</div>
 	</div>
+
+	{#if o.contact}
+		{@const c = o.contact}
+		{@const links = contactLinks(c.overdue_after_minutes)}
+		<div class="{card} mt-4">
+			<div class="text-sm text-slate-500">{m.contact.card}</div>
+			<div class="mt-1 flex flex-wrap gap-6">
+				{#each ['on_time', 'overdue', 'never'] as const as k (k)}
+					<a
+						href={links[k]}
+						title={m.contact.cardLink(m.contact.states[k])}
+						class="block hover:underline"
+					>
+						<div class="text-2xl font-semibold tabular-nums {contactColor[k]}">
+							{c[k].toLocaleString()}
+						</div>
+						<div class="text-xs text-slate-500">{m.contact.states[k]}</div>
+					</a>
+				{/each}
+			</div>
+			<div class="mt-2 text-xs text-slate-500">
+				{m.contact.threshold(thresholdText(c.overdue_after_minutes))}
+			</div>
+		</div>
+	{/if}
 
 	<div class="mt-4 grid gap-4 md:grid-cols-3">
 		<div class="{card} md:col-span-2">

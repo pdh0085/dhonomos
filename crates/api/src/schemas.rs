@@ -173,6 +173,20 @@ pub(crate) struct Device {
     /// Outcome of that wake in words, e.g. `sent over XMPP`, `sent`, `failed: ...`.
     #[schema(required)]
     last_wake_outcome: Option<String>,
+    #[schema(inline)]
+    contact: ContactState,
+}
+
+/// Contact state (ADR-117), any device status: `connected` = live XMPP session or connected
+/// USP Agent (this process only); else `never` (no contact yet), `overdue` (last contact at
+/// least `overdue_after_minutes` ago, see `Overview.contact`) or `on_time`.
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ContactState {
+    Connected,
+    OnTime,
+    Overdue,
+    Never,
 }
 
 /// Parameter value from the device snapshot.
@@ -395,6 +409,9 @@ pub(crate) struct Job {
     started_at: Option<String>,
     #[schema(required, format = DateTime)]
     finished_at: Option<String>,
+    /// `--job-four-eyes` on and the task changes devices: someone other than `created_by`
+    /// must start or approve the job.
+    approval_required: bool,
     /// Members by state.
     counts: MemberCounts,
     /// Members by state, current stage only.
@@ -689,6 +706,19 @@ pub(crate) struct OnlineCounts {
     d1: i64,
 }
 
+/// Active devices by contact state (ADR-117). Connected devices count by their last contact.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct ContactCounts {
+    /// Last contact within the threshold.
+    on_time: i64,
+    /// Last contact at least `overdue_after_minutes` ago.
+    overdue: i64,
+    /// No contact yet.
+    never: i64,
+    /// Threshold in minutes (`--device-overdue-minutes`).
+    overdue_after_minutes: i64,
+}
+
 /// Sessions in one minute.
 #[derive(Serialize, ToSchema)]
 pub(crate) struct MinuteCount {
@@ -710,6 +740,7 @@ pub(crate) struct Overview {
     /// Active devices.
     active: i64,
     online: OnlineCounts,
+    contact: ContactCounts,
     /// Devices per protocol (any status).
     by_protocol: BTreeMap<String, i64>,
     /// Devices per status.
@@ -1864,6 +1895,13 @@ mod tests {
             "{at}: {actual} where the schema allows {types:?}"
         );
         match value {
+            Value::String(s) if schema["enum"].is_array() => assert!(
+                schema["enum"]
+                    .as_array()
+                    .is_some_and(|e| e.iter().any(|v| v == s)),
+                "{at}: {s:?} not in {}",
+                schema["enum"]
+            ),
             Value::String(s) => match schema["format"].as_str() {
                 Some("uuid") => {
                     assert!(Uuid::parse_str(s).is_ok(), "{at}: {s:?} is not a UUID");
@@ -2052,6 +2090,7 @@ mod tests {
                 crate::device_value(
                     &device(full),
                     full.then(|| "id@xmpp.example/cwmp-0123456789ab".into()),
+                    if full { "connected" } else { "never" },
                 )
             }),
         );
@@ -2178,7 +2217,7 @@ mod tests {
         assert_matches(
             &doc,
             "Job",
-            &both(&|full| crate::jobs::job_json(&job(full), Some(&counts))),
+            &both(&|full| crate::jobs::job_json(&job(full), Some(&counts), full)),
         );
         assert_matches(
             &doc,
@@ -2189,6 +2228,7 @@ mod tests {
                     &counts,
                     2,
                     &dhonomos_jobs::Policy::default(),
+                    full,
                 )
             }),
         );
@@ -2687,6 +2727,11 @@ mod tests {
                 &store::Overview {
                     active: 10,
                     online: (5, 8, 10),
+                    contact: store::ContactCounts {
+                        on_time: 7,
+                        overdue: 2,
+                        never: 1,
+                    },
                     by_protocol: vec![("cwmp".into(), 7), ("usp".into(), 3)],
                     by_status: vec![("active".into(), 10)],
                     sessions_per_minute: vec![(now(), 4)],
@@ -2695,6 +2740,7 @@ mod tests {
                     versions: vec![("1.0".into(), 6)],
                 },
                 &[("major".into(), 1)],
+                1500,
             )],
         );
     }

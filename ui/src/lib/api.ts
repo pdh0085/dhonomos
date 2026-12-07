@@ -33,7 +33,20 @@ export interface Device {
 	/** Wake channel (`xmpp`, `http`, `udp`, `usp`); null = nothing sent. */
 	last_wake_method: string | null;
 	last_wake_outcome: string | null;
+	/** Contact state (ADR-117); absent from older servers -> no badge. */
+	contact?: ContactState;
 }
+
+/** `connected` = live XMPP session or connected USP Agent; `overdue` = last contact older than the server threshold. */
+export type ContactState = 'connected' | 'on_time' | 'overdue' | 'never';
+
+/** Badge colours per contact state; shared by device list and device page. */
+export const contactBadgeClass: Record<ContactState, string> = {
+	connected: 'bg-sky-100 text-sky-800',
+	on_time: 'bg-emerald-100 text-emerald-800',
+	overdue: 'bg-amber-100 text-amber-800',
+	never: 'bg-slate-200 text-slate-700'
+};
 
 /** One distinct value of a device column + count of matching devices. */
 export interface FacetValue {
@@ -166,6 +179,10 @@ export interface Job {
 	stage: number;
 	reason: string | null;
 	total: number;
+	/** Actor string (username, `key:<name>`); null for older jobs. */
+	created_by: string | null;
+	/** Four-eyes applies: the creator may not start or approve. Absent on older servers. */
+	approval_required?: boolean;
 	created_at: string;
 	started_at: string | null;
 	finished_at: string | null;
@@ -446,6 +463,8 @@ export interface Overview {
 	jobs_running: number;
 	versions: { version: string; n: number }[];
 	alarms: Record<string, number>;
+	/** Active devices by contact state; absent from older servers -> no card. */
+	contact?: { on_time: number; overdue: number; never: number; overdue_after_minutes: number };
 }
 
 export interface Parameter {
@@ -883,16 +902,19 @@ export const api = {
 			'GET',
 			`/devices/${id}/parameters?prefix=${encodeURIComponent(prefix)}`
 		).then((r) => r.items),
-	tasks: (id: string) =>
-		call<{ items: Task[] }>('GET', `/devices/${id}/tasks?limit=200`).then((r) => r.items),
+	tasks: (id: string, offset = 0) =>
+		call<{ items: Task[] }>('GET', `/devices/${id}/tasks?limit=200&offset=${offset}`).then(
+			(r) => r.items
+		),
 	events: (id: string) =>
 		call<{ items: DeviceEvent[] }>('GET', `/devices/${id}/events?limit=200`).then((r) => r.items),
 	jobs: () => call<{ items: Job[] }>('GET', '/jobs?limit=200').then((r) => r.items),
 	job: (id: string) => call<Job>('GET', `/jobs/${id}`),
-	jobMembers: (id: string, state: string) =>
+	/** Members in dispatch order; server `limit` 1-1000. */
+	jobMembers: (id: string, state: string, offset = 0, limit = 100) =>
 		call<{ items: JobMember[] }>(
 			'GET',
-			`/jobs/${id}/devices?state=${encodeURIComponent(state)}&limit=100`
+			`/jobs/${id}/devices?state=${encodeURIComponent(state)}&limit=${limit}&offset=${offset}`
 		).then((r) => r.items),
 	previewJob: (target: DeviceFilter) =>
 		call<{ count: number; sample: Device[] }>('POST', '/jobs/preview', { target }),

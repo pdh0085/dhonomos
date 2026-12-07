@@ -134,6 +134,7 @@ async fn world_with(
         store.clone(),
         UspConfig {
             mqtt: None,
+            mqtt_version: Default::default(),
             websocket: false,
             onboarding: dhonomos_core::Onboarding::default(),
             stomp: Some(dhonomos_usp_mtp::StompConfig::default()),

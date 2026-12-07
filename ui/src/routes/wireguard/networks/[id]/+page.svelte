@@ -17,6 +17,7 @@
 	import WgSecret from '$lib/components/WgSecret.svelte';
 	import { m } from '$lib/messages';
 	import { session } from '$lib/session.svelte';
+	import { formatTimeFull } from '$lib/time';
 	import {
 		deviceStateColor,
 		errorText,
@@ -335,7 +336,7 @@
 							<td class={td}>
 								<div class="min-w-0">
 									<span class="font-medium">{mb.name}</span>
-									{#if mb.revoked_at}<div class="text-xs" title={mb.revoked_at}>
+									{#if mb.revoked_at}<div class="text-xs" title={formatTimeFull(mb.revoked_at)}>
 											{m.wireguard.revoked(ago(mb.revoked_at), mb.revoked_reason)}
 										</div>{/if}
 								</div>
@@ -377,7 +378,9 @@
 							</td>
 							<td class={td} data-label={m.wireguard.tunnel}>
 								<div class="min-w-0">
-									<span class="inline-flex items-center gap-1.5" title={hs?.latest_handshake ?? ''}
+									<span
+										class="inline-flex items-center gap-1.5"
+										title={formatTimeFull(hs?.latest_handshake, '')}
 										><span
 											class="h-2 w-2 rounded-full {silent
 												? stateDot.unknown
@@ -413,12 +416,15 @@
 											>
 												{ds.detail}
 											</div>{/if}
-										{#if ds.checked_at}<div class="text-xs text-slate-500" title={ds.checked_at}>
+										{#if ds.checked_at}<div
+												class="text-xs text-slate-500"
+												title={formatTimeFull(ds.checked_at)}
+											>
 												{m.wireguard.checked(ago(ds.checked_at))}
 											</div>{/if}
 										{#if mb.rotate_requested_at}<div
 												class="text-xs text-slate-500"
-												title={mb.rotate_requested_at}
+												title={formatTimeFull(mb.rotate_requested_at)}
 											>
 												{m.wireguard.rotateRequested(ago(mb.rotate_requested_at))}
 											</div>{/if}

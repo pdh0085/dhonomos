@@ -87,5 +87,17 @@ API(`POST /api/v1/devices/{id}/tasks`), 잡(대량 작업), 프리셋 `run`에�
 | `upload` | `file_type`(`"1 Vendor Configuration File"`, `"2 Vendor Log File"`), `url` | Upload | `VendorConfigFile.{i}.Backup()` / `VendorLogFile.{i}.Upload()` |
 | `diagnostic` | `test`(`ip_ping`·`trace_route`·`ns_lookup`·`download`·`upload`·`wifi_neighbors`), `params`(중립 입력; `download`·`upload`에서 `url`을 빼면 Dhonomos 파일 서버가 시험 서버) | 객체 설정 + `8 DIAGNOSTICS COMPLETE` 후 결과 읽기 | 진단 명령(Operate) |
 | `operate` | `command`(`()`로 끝남), `input: {이름: 값}` | — | Operate |
+| `schedule_inform` | `delay_seconds`(1 이상) | ScheduleInform | — |
+| `schedule_download` | `download`와 같은 파일 필드(`sha256` 제외) + `time_windows: [{start, end, mode, user_message?, max_retries?}]` — `start`·`end`는 지금부터의 초, 창 1~2개, 마지막 `end` ≤ 72000(20시간), `mode`는 `"1 At Any Time"`·`"2 Immediately"`·`"3 When Idle"`·`"4 Confirmation Needed"`, `max_retries` 기본 -1(장비가 정함) | ScheduleDownload → TransferComplete | — |
+| `cancel_transfer` | `task`(TransferComplete를 기다리는 같은 장비의 `download`·`schedule_download`·`upload` 작업 ID) | CancelTransfer → 대상 작업은 `cancelled on the device by task <id>`로 실패 처리 | — |
+| `get_queued_transfers` | — | GetAllQueuedTransfers → 결과 `transfers` | — |
+| `install_du` | `file_id` 또는 `url`, `username?`/`password?`, `uuid?`, `execution_env?`(실행 환경 경로) | ChangeDUState(Install) → DUStateChangeComplete | `Device.SoftwareModules.InstallDU()` |
+| `update_du` | `uuid`, `file_id?`/`url?`, `username?`/`password?`, `version?` | ChangeDUState(Update) → DUStateChangeComplete | `DeploymentUnit.{i}.Update()`(UUID로 `{i}`를 찾음) |
+| `uninstall_du` | `uuid`, `version?`, `execution_env?` | ChangeDUState(Uninstall) → DUStateChangeComplete | `DeploymentUnit.{i}.Uninstall()`(보내기 직전에 장비를 읽어 UUID로 `{i}`를 찾음, 같은 UUID에 여러 버전이 있으면 `version` 필요, `execution_env`는 쓰지 않음) |
+| `request_challenge` | `challenge`(`Device.LocalAgent.ControllerTrust.Challenge.<n>.` 경로 또는 Alias), `expiration_seconds?`(1~3600) | — | `ControllerTrust.RequestChallenge()` → 결과 `challenge_id`·`instruction`·`instruction_type`·`value_type` |
+| `challenge_response` | `challenge_id`, `value`(비밀: 암호화 저장, `********`로 표시), `add_my_certificate?`(기본 true) | — | `ChallengeResponse()` → 성공하면 `Controller.{i}.AddMyCertificate()`(Controller 인증서) + 신뢰 상태 다시 읽기. 도중 끊기면 다시 보내지 않고 실패(장비의 시도 횟수 보호) |
+| `add_my_certificate` | — | — | 우리 `Controller.{i}.AddMyCertificate()`에 지금 Controller 인증서 |
+
+CWMP 전용 작업(`schedule_inform`, `schedule_download`, `cancel_transfer`, `get_queued_transfers`)을 USP 장비에 API로 만들면 422로 거절한다. 아직 `pending`인 전송은 `cancel_transfer`가 아니라 `DELETE /api/v1/tasks/{id}`로 취소한다.
 
 설정 파일 백업은 보통 API `POST /api/v1/devices/{id}/config-files`(업로드 URL을 알아서 만듦)로, 펌웨어 교체는 잡(캠페인)으로 하는 것이 편하다.

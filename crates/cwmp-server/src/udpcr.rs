@@ -1,7 +1,7 @@
 //! UDP CR (CW-08, TR-069 Annex G): signed HTTP-style GET in 1 UDP datagram
 //! -> address a NATed CPE learned with STUN.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -31,9 +31,21 @@ pub fn message(
     )
 }
 
-/// Send UDP CR x3, 1 s apart (UDP may drop it).
+/// Send UDP CR x3, 1 s apart (UDP may drop it). Source address picked by route.
 pub async fn send(
     socket: &UdpSocket,
+    addr: SocketAddr,
+    username: &str,
+    password: &str,
+) -> std::io::Result<()> {
+    send_from(socket, None, addr, username, password).await
+}
+
+/// [`send`] from local address `from` = [`crate::stun::CrBinding::local`], where the CPE's
+/// binding went: its NAT lets in only that source. `None` or refused -> by route.
+pub async fn send_from(
+    socket: &UdpSocket,
+    from: Option<IpAddr>,
     addr: SocketAddr,
     username: &str,
     password: &str,
@@ -50,7 +62,7 @@ pub async fn send(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        socket.send_to(msg.as_bytes(), addr).await?;
+        crate::stun::send_to_from(socket, msg.as_bytes(), addr, from).await?;
     }
     metrics::counter!("dhonomos_udp_connection_requests_total").increment(1);
     Ok(())
@@ -75,5 +87,33 @@ mod tests {
             <Hmac<Sha1> as KeyInit>::new_from_slice(b"secret").unwrap_or_else(|_| unreachable!());
         mac.update(b"179100000042cpeabc");
         assert!(m.contains(&format!("sig={}", hex(&mac.finalize().into_bytes()))));
+    }
+
+    /// First datagram of a UDP CR from `sender` to a fresh 127.0.0.1 receiver -> its source.
+    async fn first_cr_source(from: Option<IpAddr>) -> std::io::Result<SocketAddr> {
+        let sender = std::sync::Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+        let to = receiver.local_addr()?;
+        // 3 sends 1 s apart; the first is enough -> abort after it.
+        let task = tokio::spawn(async move { send_from(&sender, from, to, "cpe", "secret").await });
+        let mut buf = [0u8; 1500];
+        let res = tokio::time::timeout(Duration::from_secs(5), receiver.recv_from(&mut buf)).await;
+        task.abort();
+        let (n, src) = res??;
+        let text = String::from_utf8_lossy(&buf[..n]);
+        assert!(text.starts_with(&format!("GET http://{to}?ts=")), "{text}");
+        Ok(src)
+    }
+
+    #[tokio::test]
+    async fn udp_cr_send_from_chosen_source() -> std::io::Result<()> {
+        let chosen = IpAddr::from([127, 0, 0, 2]);
+        assert_eq!(first_cr_source(Some(chosen)).await?.ip(), chosen);
+        // No source -> route picks 127.0.0.1 (old behaviour).
+        assert_eq!(
+            first_cr_source(None).await?.ip(),
+            IpAddr::from([127, 0, 0, 1])
+        );
+        Ok(())
     }
 }

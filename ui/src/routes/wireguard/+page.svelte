@@ -4,6 +4,7 @@
 	import Modal from '$lib/components/Modal.svelte';
 	import { m } from '$lib/messages';
 	import { session } from '$lib/session.svelte';
+	import { formatTimeFull } from '$lib/time';
 	import { errorText, hubDot, shortKey, stateParts, stateText } from '$lib/wireguard';
 
 	let hubs = $state<WgHub[] | null>(null);
@@ -195,7 +196,9 @@
 								</td>
 								<td class={td} data-label={m.wireguard.lastSeen}>
 									<div class="min-w-0">
-										<span class="inline-flex items-center gap-1.5" title={h.last_seen_at ?? ''}
+										<span
+											class="inline-flex items-center gap-1.5"
+											title={formatTimeFull(h.last_seen_at, '')}
 											><span class="h-2 w-2 rounded-full {hubDot(h.last_seen_at)}"></span>{ago(
 												h.last_seen_at,
 												m.wireguard.never
@@ -208,8 +211,9 @@
 								</td>
 								<td class={td} data-label={m.wireguard.networks}>{h.networks}</td>
 								<td class={td} data-label={m.wireguard.token}>
-									{#if h.token_prefix}<span class="font-mono" title={h.token_created_at ?? ''}
-											>{h.token_prefix}…</span
+									{#if h.token_prefix}<span
+											class="font-mono"
+											title={formatTimeFull(h.token_created_at, '')}>{h.token_prefix}…</span
 										>{:else}<span class="text-slate-500">{m.wireguard.noToken}</span>{/if}
 								</td>
 								{#if admin}

@@ -13,6 +13,7 @@
 	import WgHistory from '$lib/components/WgHistory.svelte';
 	import WgSecret from '$lib/components/WgSecret.svelte';
 	import { m } from '$lib/messages';
+	import { formatTime, formatTimeFull } from '$lib/time';
 	import {
 		WG_THRESHOLDS,
 		deviceStateColor,
@@ -67,10 +68,7 @@
 			parts.push(
 				d.last_handshake_secs === 0
 					? m.wireguard.handshakeNever
-					: m.wireguard.handshakeBefore(
-							span(d.last_handshake_secs),
-							new Date(d.read_at).toLocaleString()
-						)
+					: m.wireguard.handshakeBefore(span(d.last_handshake_secs), formatTime(d.read_at))
 			);
 		if (d.bytes_sent !== null || d.bytes_received !== null)
 			parts.push(
@@ -277,7 +275,10 @@
 								{#if ds.detail}<div class="mt-1 max-w-xs text-xs break-words text-slate-600">
 										{ds.detail}
 									</div>{/if}
-								{#if ds.checked_at}<div class="text-xs text-slate-500" title={ds.checked_at}>
+								{#if ds.checked_at}<div
+										class="text-xs text-slate-500"
+										title={formatTimeFull(ds.checked_at)}
+									>
 										{m.wireguard.checked(ago(ds.checked_at))}
 									</div>{/if}
 							{:else}
@@ -288,7 +289,9 @@
 					<div>
 						<dt class="text-slate-500">{m.wireguard.tunnel}</dt>
 						<dd>
-							<span class="inline-flex items-center gap-1.5" title={hs?.latest_handshake ?? ''}
+							<span
+								class="inline-flex items-center gap-1.5"
+								title={formatTimeFull(hs?.latest_handshake, '')}
 								><span
 									class="h-2 w-2 rounded-full {silent
 										? stateDot.unknown
@@ -323,7 +326,7 @@
 								>{/if}
 							{#if mb.rotate_requested_at}<div
 									class="text-xs text-slate-500"
-									title={mb.rotate_requested_at}
+									title={formatTimeFull(mb.rotate_requested_at)}
 								>
 									{m.wireguard.rotateRequested(ago(mb.rotate_requested_at))}
 								</div>{/if}
@@ -340,7 +343,7 @@
 							>
 							{#if side}
 								{sideParts(side).join(' · ')}
-								<span class="text-slate-500" title={side.read_at}
+								<span class="text-slate-500" title={formatTimeFull(side.read_at)}
 									>({m.wireguard.asRead(ago(side.read_at))})</span
 								>
 							{:else}

@@ -758,6 +758,49 @@ async fn retention_deletes_old_rows_only() {
     assert!(store.list_events(dev, 10).await.unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn login_audit_purge_keeps_other_actions_and_unshipped() {
+    let (_c, store) = setup().await;
+    let rec = |action: &'static str| {
+        let store = store.clone();
+        async move {
+            store
+                .record_audit(DEFAULT_TENANT, "u1", action, "session", None, &json!({}))
+                .await
+                .unwrap()
+        }
+    };
+    let old_login = rec("auth.login").await;
+    let old_other = rec("device.delete").await;
+    let new_login = rec("auth.login").await;
+    // Backdate the two "old" records.
+    sqlx::query("UPDATE audit_log SET occurred_at = now() - interval '40 days' WHERE id = ANY($1)")
+        .bind(vec![old_login, old_other])
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let cutoff = OffsetDateTime::now_utc() - Duration::days(30);
+    // Sink has not received the old login yet -> kept.
+    assert_eq!(
+        store
+            .purge_login_audit(cutoff, Some(old_login - 1))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(store.purge_login_audit(cutoff, Some(0)).await.unwrap(), 0);
+    // No sink bound -> old login goes.
+    assert_eq!(store.purge_login_audit(cutoff, None).await.unwrap(), 1);
+    let left: Vec<i64> = store
+        .audit_after(DEFAULT_TENANT, 0, 10)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.id)
+        .collect();
+    assert_eq!(left, [old_other, new_login]);
+}
+
 /// SQL rule (`device_in_scope`, searches) = Rust rule (`DeviceScope::matches`, one device).
 #[tokio::test]
 async fn device_scopes_agree_in_sql_and_rust() {

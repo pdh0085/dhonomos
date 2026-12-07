@@ -23,6 +23,8 @@ pub struct RuntimeSettings {
     pub metrics_retention_days: i64,
     /// Last days of time series kept as raw rows.
     pub metrics_raw_days: i64,
+    /// Days `auth.login` audit records kept; 0 = forever (ADR-117).
+    pub audit_login_retention_days: i64,
     /// Alarm webhook URLs.
     pub webhook_url: Vec<String>,
     /// SMTP server for alarm e-mails.
@@ -41,6 +43,10 @@ pub struct RuntimeSettings {
     pub session_idle_minutes: i64,
     /// API requests/s per caller; 0 = no limit.
     pub api_rate_limit: u32,
+    /// Viewers see IP addresses with the host part masked (ADR-117).
+    pub viewer_mask_addresses: bool,
+    /// Device attribute keys whose values viewers do not see (ADR-117).
+    pub viewer_masked_attributes: Vec<String>,
     /// CWMP sessions per CPE per minute; 0 = no limit.
     pub cpe_session_limit: u32,
     /// Max parameters stored from one CPE message.
@@ -49,6 +55,8 @@ pub struct RuntimeSettings {
     pub cpe_max_params_per_device: usize,
     /// Idle seconds -> CWMP session aborted.
     pub session_timeout: u64,
+    /// Active device without contact longer than this, minutes -> overdue (ADR-117). Min 1.
+    pub device_overdue_minutes: i64,
     /// Max upload size, bytes.
     pub files_max_bytes: u64,
     /// Bandwidth of all device downloads together, Mbit/s.

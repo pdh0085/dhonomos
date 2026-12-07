@@ -52,7 +52,7 @@ pub use filter::{FilterError, FilterExpr};
 pub use jobs::{DeviceFilter, Job, JobCounts, JobMember, LeaderLock, NewJob};
 pub use metrics::{DeviceMetric, MetricBucket};
 pub use models::{SupportedModel, device_fingerprint};
-pub use overview::Overview;
+pub use overview::{ContactCounts, Overview};
 pub use params::{CappedUpsert, ParamUpdate, ParamsWritten, RejectedParam, StoredParam};
 pub use presets::{PresetChange, PresetWrite, StoredPreset};
 pub use retention::Purged;

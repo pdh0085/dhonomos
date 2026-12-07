@@ -20,7 +20,7 @@ use crate::param_store;
 use crate::presets::{MatchContext, Presets};
 use crate::secrets::SecretBox;
 use crate::task::TaskKind;
-use crate::wireguard::WgAnswer;
+use crate::wireguard::{WgAnswer, WgForce};
 
 /// CPE auth to the ACS.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1136,6 +1136,40 @@ impl CwmpBackend {
         .await
     }
 
+    /// CPE cancelled transfer `target` -> fail its task (store has no `cancelled` for running).
+    /// Inner `Err` = target missing / other device (L-1: CommandKey alone selects nothing).
+    async fn cancel_confirmed(
+        &self,
+        device: Uuid,
+        cancel: Uuid,
+        target: Uuid,
+    ) -> Result<Result<serde_json::Value, String>, dhonomos_store::StoreError> {
+        let Some(t) = self
+            .store
+            .get_task(target)
+            .await?
+            .filter(|t| t.device_id == device)
+        else {
+            return Ok(Err(format!("task {target} not found")));
+        };
+        // Jobs + presets skip the API check -> never fail a non-transfer task here.
+        if !crate::task::TRANSFER_KINDS.contains(&t.kind.as_str()) {
+            return Ok(Err(format!("task {target} is not a transfer")));
+        }
+        let msg = format!("cancelled on the device by task {cancel}");
+        if self.store.fail_task(t.id, &msg).await? {
+            debug!(%device, task = %cancel, %target, "transfer cancelled on the device");
+            Ok(Ok(json!({ "cancelled": target })))
+        } else {
+            // TransferComplete came first.
+            debug!(%device, task = %cancel, %target, "transfer already finished");
+            Ok(Ok(json!({
+                "cancelled": null,
+                "note": format!("task {target} had already finished"),
+            })))
+        }
+    }
+
     /// Own credentials for the device (CO-16), if the setup asks for them.
     ///
     /// Not before operator admission (M-4): `quarantine` mode -> device waits as
@@ -1665,6 +1699,18 @@ impl CwmpBackend {
                 })),
                 Rpc::DownloadResponse(r) => Ok(json!({ "status": r.status })),
                 Rpc::UploadResponse(r) => Ok(json!({ "status": r.status })),
+                Rpc::GetAllQueuedTransfersResponse(r) => Ok(json!({
+                    "transfers": r.transfer_list.iter()
+                        .map(|t| json!({
+                            "command_key": t.command_key,
+                            "state": t.state,
+                            "is_download": t.is_download,
+                            "file_type": t.file_type,
+                            "file_size": t.file_size,
+                            "target_file_name": t.target_file_name,
+                        }))
+                        .collect::<Vec<_>>()
+                })),
                 other => Ok(json!({ "response": other.name() })),
             }
         }
@@ -1674,6 +1720,38 @@ impl CwmpBackend {
             json!({ "warning": "snapshot not updated" })
         })
     }
+}
+
+/// DUStateChangeComplete OpResultStruct -> event detail / task result entry.
+fn du_result(r: &dhonomos_cwmp_codec::OpResult) -> serde_json::Value {
+    du_result_fields(
+        &r.uuid,
+        &r.deployment_unit_ref,
+        &r.version,
+        &r.current_state,
+        r.resolved,
+        &r.fault,
+    )
+}
+
+/// Fields shared by OpResultStruct and AutonOpResultStruct.
+fn du_result_fields(
+    uuid: &str,
+    deployment_unit_ref: &str,
+    version: &str,
+    current_state: &str,
+    resolved: bool,
+    fault: &dhonomos_cwmp_codec::DeploymentUnitFault,
+) -> serde_json::Value {
+    json!({
+        "uuid": uuid,
+        "deployment_unit_ref": deployment_unit_ref,
+        "version": version,
+        "current_state": current_state,
+        "resolved": resolved,
+        "fault_code": fault.fault_code,
+        "fault_string": fault.fault_string.as_deref().unwrap_or_default(),
+    })
 }
 
 /// What a GPV response stores in the snapshot.
@@ -2136,8 +2214,16 @@ impl Backend for CwmpBackend {
             }
             // Every boot -> forced WireGuard run: boot may come with lost config (e.g. factory
             // reset + restore from backup); one `Device.WireGuard.` read per boot is cheap.
-            let wg_forced = zero_touch || events.contains(&EventCode::Boot);
-            self.wg_inform(&device, wg_forced, &inf.current_time).await;
+            // Plain boot + unsupported device -> no force, waits for RETRY_AFTER (read would
+            // only fail again, 9005 on every boot).
+            let wg_force = if zero_touch {
+                WgForce::ZeroTouch
+            } else if events.contains(&EventCode::Boot) {
+                WgForce::Boot
+            } else {
+                WgForce::No
+            };
+            self.wg_inform(&device, wg_force, &inf.current_time).await;
             let presets = self.presets.get();
             if !presets.is_empty() {
                 let (tags, attributes) = self
@@ -2202,13 +2288,68 @@ impl Backend for CwmpBackend {
                         self.store.complete_task(*device, task, outcome).await?;
                     }
                 }
+                Rpc::DUStateChangeComplete(c) => {
+                    let results: Vec<_> = c.results.iter().map(du_result).collect();
+                    let detail = json!({
+                        "command_key": c.command_key,
+                        "results": results,
+                    });
+                    self.store
+                        .record_event(
+                            self.tenant_id,
+                            Some(*device),
+                            "du_state_change_complete",
+                            &detail,
+                        )
+                        .await?;
+                    // Not a task ID -> device acted on its own; event only.
+                    if let Ok(task) = c.command_key.parse::<Uuid>() {
+                        let failed = c.results.iter().find(|r| r.fault.fault_code != 0);
+                        let outcome = match failed {
+                            // One operation sent -> none back is an error.
+                            _ if c.results.is_empty() => {
+                                Err("DUStateChangeComplete has no results".to_owned())
+                            }
+                            Some(r) => Err(format!(
+                                "{} {}",
+                                r.fault.fault_code,
+                                r.fault.fault_string.as_deref().unwrap_or_default()
+                            )),
+                            None => Ok(json!({ "results": results })),
+                        };
+                        // Reporting device completes only its own tasks (L-1).
+                        self.store.complete_task(*device, task, outcome).await?;
+                    }
+                }
+                Rpc::AutonomousDUStateChangeComplete(c) => {
+                    let results: Vec<_> = c
+                        .results
+                        .iter()
+                        .map(|r| {
+                            let mut v = du_result_fields(
+                                &r.uuid,
+                                &r.deployment_unit_ref,
+                                &r.version,
+                                &r.current_state,
+                                r.resolved,
+                                &r.fault,
+                            );
+                            v["operation_performed"] = json!(r.operation_performed);
+                            v
+                        })
+                        .collect();
+                    self.store
+                        .record_event(
+                            self.tenant_id,
+                            Some(*device),
+                            "autonomous_du_state_change_complete",
+                            &json!({ "results": results }),
+                        )
+                        .await?;
+                }
                 other => {
                     let kind = match other {
                         Rpc::AutonomousTransferComplete(_) => "autonomous_transfer_complete",
-                        Rpc::DUStateChangeComplete(_) => "du_state_change_complete",
-                        Rpc::AutonomousDUStateChangeComplete(_) => {
-                            "autonomous_du_state_change_complete"
-                        }
                         Rpc::RequestDownload(_) => "request_download",
                         Rpc::Kicked(_) => "kicked",
                         _ => return Ok(()),
@@ -2346,6 +2487,33 @@ impl Backend for CwmpBackend {
             }
             return;
         }
+        if let (
+            TaskKind::CancelTransfer { task: target },
+            Outcome::Response(Rpc::CancelTransferResponse(_)),
+        ) = (&task.kind, &completed.outcome)
+        {
+            let done = match self.cancel_confirmed(*device, task.id, *target).await {
+                Ok(Ok(result)) => self
+                    .store
+                    .complete_task(*device, task.id, Ok(result))
+                    .await
+                    .map(drop),
+                // Target gone / other device -> resend would not help -> final.
+                Ok(Err(e)) => self.store.fail_task(task.id, &e).await.map(drop),
+                // DB error -> retry path; DB text stays out of the task.
+                Err(e) => {
+                    debug!(task = %task.id, error = %e, "cannot end the cancelled transfer");
+                    self.store
+                        .complete_task(*device, task.id, Err(format!("cannot end task {target}")))
+                        .await
+                        .map(drop)
+                }
+            };
+            if let Err(e) = done {
+                warn!(task = %task.id, error = %e, "failed to record task result");
+            }
+            return;
+        }
         let outcome = match &completed.outcome {
             Outcome::Response(rpc) => {
                 let result = self.apply_response(*device, &task, rpc).await;
@@ -2355,9 +2523,13 @@ impl Backend for CwmpBackend {
                 let transfer_pending = matches!(
                     rpc,
                     Rpc::DownloadResponse(r) if r.status == 1
-                ) || matches!(rpc, Rpc::UploadResponse(r) if r.status == 1);
+                ) || matches!(rpc, Rpc::UploadResponse(r) if r.status == 1)
+                    // No Status field -> always queued on the CPE.
+                    || matches!(rpc, Rpc::ScheduleDownloadResponse(_))
+                    || matches!(rpc, Rpc::ChangeDUStateResponse(_));
                 if transfer_pending {
-                    // Completed later by TransferComplete, CommandKey = task ID.
+                    // Completed later by TransferComplete / DUStateChangeComplete,
+                    // CommandKey = task ID.
                     let _ = self.store.mark_task_waiting(task.id, &result).await;
                     return;
                 }

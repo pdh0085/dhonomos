@@ -96,6 +96,7 @@ DHONOMOS_SESSION_IDLE_MINUTES=30        # 쓰지 않으면 끝나는 시간 (기
 | `--secure-cookies` | 세션 쿠키 `__Host-dhonomos_session`(Secure, Path=/, Domain 없음). 이 이름을 쓰는 동안 옛 이름(`dhonomos_session`)은 세션으로 읽지 않는다(형제 도메인이 심은 쿠키로 세션을 고정하지 못하게). 신뢰 프록시가 `X-Forwarded-Proto: https`를 보냈는데 이 옵션이 꺼져 있으면 쿠키는 `Secure`로 나가지만 접두사는 없고, 경고가 로그에 10분에 한 번 나온다. 기동 때 신뢰 프록시나 https 공개 주소가 있는데 이 옵션이 꺼져 있으면 경고한다. |
 | `--require-totp-roles` | 2단계 인증을 **반드시** 써야 하는 역할(`admin,operator,viewer` 중 쉼표로; `none` = 없음; 기본 `admin`). 이 역할의 계정이 비밀번호로 로그인했는데 2단계가 없으면 세션은 **등록 전용**이다(나머지 API는 403 `two-factor enrollment required`). 목록에 든 역할은 2단계를 끌 수도 없다. 점검 X-6: operator는 전체 장비에 공장 초기화·펌웨어 배포 잡을 낼 수 있으므로 인터넷에 열 때는 `admin,operator`. API 키·`--api-token`·SSO는 해당 없음. 옛 `--require-admin-totp`는 그대로 동작한다: 명시하면 `true`는 admin을 목록에 더하고 `false`는 목록에서 뺀다(명시하지 않으면 목록만 본다). |
 | `--session-idle-minutes` | 이 시간 동안 쓰지 않은 세션은 끝난다(기본 60, 0 = 끔). 마지막 사용 시각은 분당 한 번만 갱신해 쓰기 부담이 없고, 열려 있는 실시간 스트림(SSE)은 유휴로 세지 않는다. `--session-hours`(최대 수명)와는 별개로 둘 다 적용된다. |
+| `--job-four-eyes` | 켜면 장비를 바꾸는 잡은 **만든 사람이 아닌 사람**이 시작하고 다음 단계를 승인해야 한다(기본 끔, [4i](#4i-대량-작업잡-안전장치)). 변경 관리(ITIL·four-eyes)가 필요한 사업자용이다. |
 
 로그인 잠금: 같은 사용자 이름을 **같은 클라이언트 주소**에서 15분에 5번 틀리면 그 주소만 잠기고(다른 주소의 같은 계정은 안 잠긴다), **모든 주소를 합쳐** 한 이름에 15분에 50번 틀리면 그 이름이 잠긴다(분산 추측 상한). 시도는 확인 **전에** 센다(동시에 보낸 요청이 한도를 넘기지 못한다; 비밀번호 해시를 못 한 503이나 2단계 코드만 요구한 응답은 되돌려 준다). 2단계 화면(setup·disable·recovery-codes)은 계정 id와 주소별로 같은 한도를 따로 센다. 한도에 닿으면 올바른 비밀번호도 429다.
 
@@ -256,7 +257,7 @@ docker compose kill -s HUP dhonomos      # 또는 kill -HUP <pid>
 - 파일이 바뀌면 두 파일을 다시 읽어 파싱하고 키가 인증서와 맞는지 확인한 뒤 교체한다. **새 연결부터** 새 인증서를 쓰고, 열린 연결은 그대로다. 로그 `TLS certificate reloaded`(경로와 만료일).
 - 실패하면(쓰는 중인 파일, 키 불일치, 형식 오류) 기존 인증서를 그대로 쓰고 로그 `TLS certificate reload failed; keeping the current certificate`를 파일 상태마다 한 번 남긴다. 매 확인마다 다시 시도하므로 파일을 고치면 곧 반영된다.
 - 갱신 도구가 파일을 쓰는 순서와 무관하지만, 가능하면 임시 파일에 쓴 뒤 이름을 바꾸는 방식(certbot의 심볼릭 링크 교체 포함)이 가장 깔끔하다.
-- 지표: `dhonomos_tls_reload_total{listener="acs|files|xmpp|usp_wss|usp_stomp|usp_mqtt_broker", result="ok|error"}`. `error`가 계속 늘면 아직 못 읽는 상태다.
+- 지표: `dhonomos_tls_reload_total{listener="acs|files|xmpp|usp", result="ok|error"}`. `error`가 계속 늘면 아직 못 읽는 상태다.
 - `--usp-ca-dir`의 CA가 발급한 wss·STOMP·MQTT 브로커 인증서(`--usp-ws-tls-cert` 없음, 유효기간 90일)는 파일이 없으므로 **만료 7일 전에 자동으로 다시 발급**한다. 기동 때 한 번, 이후 1시간마다 만료일을 확인하고(시계가 바뀌거나 호스트가 멈췄다 깨어나도 1시간 안에 알아챈다), 만료까지 7일 이하면 같은 이름(SAN)으로 새 키를 만들어 새 인증서를 발급해 교체한다. 새 연결부터 새 인증서를 쓰고 열린 연결은 그대로다. 로그 `TLS certificate renewed`(`listener`와 새 만료일).
 - 재발급이 실패하면(서명·난수 생성 오류 등. CA 키는 기동 때 메모리에 올려 두므로 파일에는 다시 접근하지 않는다) 기존 인증서를 그대로 쓰고 로그 `TLS certificate renewal failed; keeping the current certificate`를 남기며 다음 확인(1시간 뒤)에 다시 시도한다. 같은 지표 `dhonomos_tls_reload_total`에 `result="error"`가 쌓인다. 발급한 인증서는 어디에도 저장하지 않는다(기동할 때마다 새로 발급, wss·STOMP·MQTT 브로커는 각각 따로 발급·갱신).
 
@@ -362,6 +363,7 @@ wss 인증서가 필수(ADR-094)이고 인증서가 발급된 EndpointID는 모�
 
 ## 4e. 감사 로그 외부 전송
 DB가 변조되어도 남는 사본을 SIEM·로그 수집기에 둔다(ADR-083).
+- **열람 권한**(ADR-117): 범위 없는 admin은 감사 기록 전체를 읽는다. operator·viewer와 범위가 있는 계정은 자기가 한 일만 읽는다(`GET /api/v1/audit`의 `?actor=`는 무시된다). 동료의 로그인 시각과 주소를 볼 수 없게 하려는 것이다(직원 감시 우려, 독일 BetrVG §87). 외부 감사인에게는 계정을 주지 말고 아래 웹훅 사본을 준다. 웹훅은 권한과 상관없이 모든 기록을 보낸다.
 - 설정: `--audit-webhook-url https://siem.example/dhonomos`와 `--audit-webhook-secret <비밀>`.
 - 동작:
   - 프로세스 하나가 감사 기록을 오래된 순서로 최대 500건씩 POST한다. 본문은 `{"source": "dhonomos", "tenant_id", "records": [{id, occurred_at, actor, action, target_type, target_id, detail}]}`이고, `X-Dhonomos-Signature: sha256=<HMAC>`를 붙인다.
@@ -487,6 +489,55 @@ CPE가 STUN 서버에 바인딩을 보내 자기 UDP 주소를 알리면, ACS가
 - `dhonomos_xmpp_auth_total{result="fail"}`: 장비의 `Password`가 ACS의 것과 다르다(공장 초기화·수동 변경). `DELETE .../credentials/xmpp` 뒤 다음 trigger에서 새로 발급한다. `locked`가 늘면 같은 장비·주소가 계속 틀리는 중이다.
 - 깨우기가 HTTP로 가는데 `xmpp_connected_at`이 있다: `--role api` 프로세스가 깨우고 있다(위 단일 프로세스. 이때 `xmpp_jid`도 `null`이다). 또는 장비가 10초 안에 답하지 않는다(`dhonomos_xmpp_connection_requests_sent_total`은 늘고 `sent_xmpp`는 그대로). 장비의 `last_wake_method`가 `http`이면 XMPP로 가지 않은 것이다.
 
+## 4i. 대량 작업(잡) 안전장치
+
+UI 점검(운영자 5명, ADR-116) 뒤 잡·프리셋의 사고 방지 장치다.
+
+- **잡 시작 확인**: "Review and start"를 누르면 요약 창이 열린다. 창에는 작업, 대상 조건, 파일, 정책, 시간 창과 대상 장비 수가 나온다. 장비 수는 창이 열릴 때 그 자리에서 다시 센다. 그 수를 직접 입력해야 시작된다. 입력칸에서 Enter를 눌러도 시작되지 않는다. 초안으로 저장한 잡을 잡 화면에서 Start할 때도 같은 창을 거친다.
+- **대상 전체**: 대상 조건을 모두 비우면 서버는 active 장비 전체를 대상으로 잡는다. UI는 "All active devices"를 따로 체크해야 이런 잡을 받는다. 초안도 같다.
+- **four-eyes**(`--job-four-eyes`, `DHONOMOS_JOB_FOUR_EYES`, 기본 끔): 켜면 장비를 바꾸는 잡을 만든 사람은 그 잡을 시작하지도, 다음 단계를 승인하지도 못한다(403). 읽기 작업(`get_parameter_values`·`get_parameter_names`·`get_queued_transfers`)은 해당하지 않는다.
+  - 그래서 만든 사람은 초안으로 저장하고, 다른 operator 이상이 Start·Approve를 누른다.
+  - pause·resume·cancel은 누구나 할 수 있다.
+  - 잡 화면은 `approval_required`가 켜진 잡에서 만든 사람의 Start·Approve를 비활성으로 두고 이유를 보여 준다.
+  - **사람은 "행위자 이름"으로 구별한다**: 로그인 세션은 사용자 이름, API 키는 `key:<이름>`, `--api-token`은 `api-token`이다.
+    - 같은 사람이 세션과 자기 API 키를 함께 쓰면 두 사람으로 보인다. four-eyes를 쓰는 설치에서는 operator에게 개인 API 키를 주지 않는다.
+    - 이름이 같은 API 키 둘은 한 사람으로 본다.
+    - `--api-token` 하나로만 쓰면 모든 호출이 한 사람이므로, 장비를 바꾸는 잡은 시작할 수 없다.
+- **시간 창과 시간대**: 잡의 "Daily window"는 `Asia/Seoul`·`Europe/Berlin` 같은 IANA 시간대 이름으로 정한다(`policy.window.time_zone`). 서머타임(CET↔CEST 등)을 따른다. 시간대 데이터는 바이너리에 들어 있어 scratch 이미지에서도 같다.
+  - UI는 브라우저의 시간대가 기본값이고, 다음 창을 미리 보여 준다.
+  - 예전 방식(`utc_offset_minutes`)도 받는다. 시간대 이름이 있으면 오프셋은 무시한다.
+  - 시작과 끝이 같은 창은 열리지 않는다(UI가 막는다).
+  - 모르는 시간대는 422다.
+- **비밀값**: 작업·잡·프리셋의 `values[i]` 중 이름이 `Password`·`Passphrase`·`PreSharedKey`·`WEPKey`·`Secret`으로 끝나는 값(대소문자 무시)은 `"secret": true`가 없어도 봉인해 저장하고 `********`로 보여 준다. OSS/BSS가 표시 없이 보내도 같다.
+- **새 프리셋**: 꺼짐·빈 작업으로 시작한다. 켜진 채로 장비 조건(OUI·Product class·버전·태그·속성·새/기존 장비) 없이 저장하면 "모든 장비에 적용" 확인창이 뜬다.
+- **확인창**: 장비 작업 Reboot·Download, Quarantine, Replace, 규칙·장비 조건이 없는 silence, 잡 Approve, 사용자 역할 변경·비활성화, API 키 폐기.
+- **기록**: 잡 화면의 "Change record"에 만든 사람, 대상, 작업(비밀은 가림), 정책, 시각이 나온다. 감사 로그 `job.create`에도 작업 내용(비밀은 가림)과 정책이 남는다. 정지·취소 사유에는 사람 이름이 들어간다.
+
+## 4j. 장비 연락 상태
+장비 목록, 장비 화면, Overview는 수명주기 상태(`active`·`quarantined`·`retired`)와 따로 **연락 상태**를 색 배지로 보여 준다(ADR-117).
+- **Connected**: 지금 XMPP 세션이 있거나 USP Agent가 이 서버에 붙어 있다.
+- **On time**: 마지막 연락이 기준 시간 안이다.
+- **Overdue**: 마지막 연락이 기준 시간보다 오래됐다.
+- **Never seen**: 한 번도 연락하지 않았다(사전 등록만 한 장비 등).
+- CWMP 장비는 Inform 사이에 켜져 있는지 알 수 없다. 그래서 "Online" 대신 "제때 연락했는가"를 보인다.
+- 기준: `--device-overdue-minutes`(`DHONOMOS_DEVICE_OVERDUE_MINUTES`, 기본 1500 = 25시간, 런타임 설정이라 Server configuration에서 바꿀 수 있다). 하루 한 번 Inform하는 장비가 잘못 Overdue로 뜨지 않게 잡은 값이다. 운영하는 Inform 주기의 2배에 여유를 더한 값으로 줄인다(예: 1시간 주기 -> 150).
+- API: 장비 JSON의 `contact`(`connected`·`on_time`·`overdue`·`never`), `GET /api/v1/overview`의 `contact`(`on_time`·`overdue`·`never`·`overdue_after_minutes`, active 장비만). Overview 숫자를 누르면 같은 조건의 장비 목록이 열린다(`last_contact > <기준>m and last_contact exists` 등).
+- Offline 알람 규칙(`offline_minutes`)과는 별개다. 알람은 조치용이고 규칙 묶음마다 대상이 다르다.
+
+## 4k. 역할별 화면
+UI는 계정의 역할(`/auth/me`)이 할 수 없는 동작의 버튼을 보이지 않는다(ADR-117). 권한 검사는 서버가 하고, 화면은 403을 미리 피하게 할 뿐이다.
+- viewer: 읽기만. 작업·잡·프리셋·파일·백업·사일런스·Ack 버튼과 New job 화면의 폼이 없다. 프리셋 편집 화면은 내용만 보이고 Save가 없다.
+- operator: 장비 삭제·인증서·사용자·키·서버 설정 같은 admin 동작이 없다. 범위(scope)가 있으면 전 장비에 걸리는 쓰기(장비 추가·속성 가져오기·파일·프리셋 저장)도 없다.
+- Settings 화면은 admin이 아니면 "This page needs the admin role."만 보인다. 감사 로그 화면은 admin이 아니면 자기 기록만 보인다고 알린다(4e).
+
+## 4l. viewer에게 가입자 개인정보 가리기
+viewer(헬프데스크, 관제 화면 등)에게 가입자의 공인 IP와 지정한 속성을 가린다(ADR-117). operator·admin은 그대로 본다.
+- `--viewer-mask-addresses`(`DHONOMOS_VIEWER_MASK_ADDRESSES`, 기본 **켬**): IP 주소의 호스트 부분을 가린다. IPv4는 끝자리(`203.0.113.*`), IPv6는 앞 64비트 뒤(`2001:db8:1:2::*`). 포트는 남긴다. URL의 호스트가 이름이면 `*`가 된다.
+  - 대상: 장비 JSON(`last_remote_addr`, `udp_cr_address`, `connection_request_url`, `usp_ws_url`), 장비 이벤트의 `detail.remote`(REST, SSE), 값이 공인 IP 하나인 파라미터(WAN 주소 등; 사설·루프백·링크로컬·CGNAT 100.64/10 주소는 그대로), 작업 결과 안의 공인 IP 문자열, 장비 CSV.
+- `--viewer-masked-attributes`(`DHONOMOS_VIEWER_MASKED_ATTRIBUTES`, 쉼표로 구분한 속성 키, 기본 없음): 적은 키의 값을 viewer에게 `********`로 보인다(예: `customer_name,phone`). 주소 가림 스위치와 따로 동작한다. 가입자 ID처럼 헬프데스크가 장비를 찾는 데 쓰는 키는 적지 않는다.
+- 둘 다 런타임 설정이라 Server configuration에서 바꿀 수 있다. 바꾸면 다음 요청부터 적용된다(열린 SSE 연결은 연결할 때의 값을 쓴다).
+- 한계: 설정 백업과 그 비교(diff) 값, 진단 경로의 홉 주소, 주소로 하는 장비 검색은 가리지 않는다. 감사 로그는 admin만 전체를 본다(4e).
+
 ## 5. 보존 기간
 | 데이터 | 기본 | 플래그 |
 |---|---|---|
@@ -495,8 +546,16 @@ CPE가 STUN 서버에 바인딩을 보내 자기 UDP 주소를 알리면, ACS가
 | 해제된 알람·끝난 사일런스 | 90일 | `--alarms-retention-days` |
 | 시계열 원본 / 전체 | 2일 / 30일 | `--metrics-raw-days` / `--metrics-retention-days` |
 | 감사 로그 | 무기한 | — |
+| 감사 로그 중 로그인 기록(`auth.login`) | 무기한 | `--audit-login-retention-days` |
 
 0은 무기한. 정리는 1시간마다 1만 행씩 나눠 지운다(ADR-052).
+
+**로그인 기록 보존**(ADR-117): 로그인 기록에는 누가, 언제, 어느 주소에서 로그인했는지가 남는다. 직원 개인정보라 나라마다 요구가 반대다.
+- 독일 등: 노사협의회(Betriebsrat)·GDPR 검토에서 짧은 보존 기간(예: 90일)을 요구할 수 있다.
+- 한국: 개인정보처리시스템의 접속기록은 오래(1년 이상) 보관하라는 요구가 있을 수 있다. 적용 여부는 법무에 확인한다.
+- 그래서 기본은 무기한이고, 설치하는 곳이 정한다. 런타임 설정이라 Server configuration에서 바꿀 수 있다.
+- `--audit-webhook-url`을 쓰면 **웹훅이 아직 받지 않은 기록은 지우지 않는다**. 장기 보관은 SIEM 사본으로 하고 DB에서는 짧게 두는 구성이 된다.
+- 다른 감사 기록(설정 변경, 작업, 인증서 등)은 이 설정과 상관없이 남는다.
 
 ## 6. 모니터링
 - `GET /healthz`(인증 없음) — 살아 있음. `GET /metrics` — Prometheus 형식(viewer 이상 계정·API 키).
@@ -521,7 +580,7 @@ CPE가 STUN 서버에 바인딩을 보내 자기 UDP 주소를 알리면, ACS가
 | `dhonomos_usp_request_replaced_total` | 보낸 연결이 같은 Agent의 새 연결로 교체되어 곧바로 실패시킨 요청 수(ADR-109, 4f 요청 타임아웃). 늘면 Agent의 주소가 자주 바뀌거나(회선 전환) 연결이 자주 다시 맺어지는 것이다. `dhonomos_usp_connections_closed_total{reason="replaced"}`와 함께 본다 |
 | `dhonomos_usp_mqtt_broker_connections` | 내장 MQTT 브로커의 열린 연결(CONNECT 이후, EID 확인 전 포함) |
 | `dhonomos_usp_mqtt_broker_received_total`, `_sent_total` | Agent가 보낸·Controller가 보낸 Record(PUBLISH) 수 |
-| `dhonomos_usp_mqtt_broker_rejected_total{reason}` | 내장 MQTT 브로커가 거절·끊은 연결/패킷. `reason`: `credentials`(공용 계정 불일치), `certificate`·`endpoint_id`(인증서·EID 불일치), `auth_method`·`client_id`(지원 안 하는 확장 인증, 너무 긴 Client ID), `topic`(허용 안 된 토픽), `subscription`(와일드카드·공유 구독), `qos2`·`retain`·`topic_alias`·`protocol`·`malformed`(MQTT 위반), `keep_alive`(무응답), `protocol_version`(3.1.1/3.1 클라이언트), `connect`(CONNECT 제한 시간·잘못된 첫 패킷), `record`(첫 Record를 읽지 못함), `connections_total`·`connections_per_ip`(연결 상한, accept 직후 닫음), `limits`(패킷·필터·속성 크기 상한), `partial_packet`(패킷이 제때 다 오지 않음), `ack_timeout`(Receive Maximum 창이 PUBACK 없이 가득 참) |
+| `dhonomos_usp_mqtt_broker_rejected_total{reason}` | 내장 MQTT 브로커가 거절·끊은 연결/패킷. `reason`: `credentials`(공용 계정 불일치), `certificate`·`endpoint_id`(인증서·EID 불일치), `auth_method`·`client_id`(지원 안 하는 확장 인증, 너무 긴 Client ID), `topic`(허용 안 된 토픽), `subscription`(와일드카드·공유 구독), `qos2`·`retain`·`topic_alias`·`protocol`·`malformed`(MQTT 위반), `keep_alive`(무응답), `protocol_version`(MQTT 3.1 등 지원하지 않는 레벨), `connect`(CONNECT 제한 시간·잘못된 첫 패킷), `record`(첫 Record를 읽지 못함), `connections_total`·`connections_per_ip`(연결 상한, accept 직후 닫음), `limits`(패킷·필터·속성 크기 상한), `partial_packet`(패킷이 제때 다 오지 않음), `ack_timeout`(Receive Maximum 창이 PUBACK 없이 가득 참) |
 | `dhonomos_usp_mqtt_broker_tls_handshake_failures_total` | 내장 MQTT 브로커 TLS 핸드셰이크 실패 |
 | `dhonomos_connections_closed_before_tls_total{listener}` | TLS 리스너(`cwmp`·`files`·`usp_ws`·`usp_mqtt`·`usp_stomp`)에 TCP로만 연결했다가 한 바이트도 보내지 않고 닫은 연결. CPE의 ACS 도달성 점검이나 로드밸런서 상태 점검이 대부분이라 TLS 핸드셰이크 실패로 세지 않고 거절 로그도 남기지 않는다(`debug` 한 줄만) |
 | `dhonomos_usp_stomp_connections`, `dhonomos_usp_stomp_rejected_total` | 내장 STOMP 브로커의 열린 연결. 거절은 로그인 실패와 크기·헤더 수 상한을 넘은 프레임(로그인 전 8 KiB 포함) |

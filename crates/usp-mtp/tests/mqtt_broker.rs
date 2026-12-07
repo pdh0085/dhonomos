@@ -9,6 +9,8 @@ use dhonomos_pki::{Ca, Issued, Profile};
 use dhonomos_usp_mtp::{Inbound, MqttBrokerConfig, MqttBrokerMtp, MultiMtp, tls_acceptor};
 use dhonomos_usp_proto::{UspVersion, builder};
 use prost::Message as _;
+use rumqttc::mqttbytes::QoS as QoS4;
+use rumqttc::mqttbytes::v4;
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::mqttbytes::v5::{
     ConnAck, Connect, ConnectProperties, ConnectReturnCode, DisconnectReasonCode, Filter, Login,
@@ -676,19 +678,9 @@ async fn connect_is_checked() {
 }
 
 #[tokio::test]
-async fn mqtt_3_1_1_is_refused_in_a_connack_a_3_1_1_client_reads() {
+async fn mqtt_3_1_is_refused_in_a_connack_it_reads() {
     let env = Env::start(MqttBrokerConfig::default()).await;
-    // CONNECT: "MQTT" level 4, clean session, keep alive 60, client id "c".
-    let v311 = [
-        0x10, 0x0D, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, b'c',
-    ];
-    let mut c = env.tcp().await;
-    c.send_raw(&v311).await;
-    let mut got = Vec::new();
-    c.io.read_to_end(&mut got).await.unwrap();
-    // Return code 1 = unsupported MQTT protocol level.
-    assert_eq!(got, [0x20, 0x02, 0x00, 0x01]);
-    // MQTT 3.1 (level 3, "MQIsdp") -> same.
+    // MQTT 3.1 (level 3, "MQIsdp") -> return code 1 = unsupported MQTT protocol level.
     let v31 = [
         0x10, 0x0F, 0x00, 0x06, b'M', b'Q', b'I', b's', b'd', b'p', 0x03, 0x02, 0x00, 0x3C, 0x00,
         0x01, b'c',
@@ -2128,4 +2120,272 @@ async fn a_revoked_certificate_is_refused_and_its_connections_are_closed() {
     // List replaced as a whole: certificate not in it -> allowed again.
     assert_eq!(multi.set_revoked(Default::default()), 0);
     let _back = tls_agent(&env, &ca, Some(&alice), "os::alice").await;
+}
+
+/// Scripted MQTT 3.1.1 client (rumqttc `mqttbytes::v4` packets).
+struct Raw4 {
+    io: tokio::net::TcpStream,
+    buf: BytesMut,
+}
+
+impl Raw4 {
+    async fn connect(env: &Env, client_id: &str, login: Option<(&str, &str)>) -> Self {
+        let mut connect = v4::Connect::new(client_id);
+        connect.keep_alive = 60;
+        if let Some((u, p)) = login {
+            connect.set_login(u, p);
+        }
+        Self::open(env, connect).await
+    }
+
+    /// New connection, `connect` sent.
+    async fn open(env: &Env, connect: v4::Connect) -> Self {
+        let mut c = Self {
+            io: tokio::net::TcpStream::connect(env.addr).await.unwrap(),
+            buf: BytesMut::new(),
+        };
+        c.send(v4::Packet::Connect(connect)).await;
+        c
+    }
+
+    async fn send(&mut self, p: v4::Packet) {
+        let mut b = BytesMut::new();
+        p.write(&mut b, usize::MAX).unwrap();
+        self.io.write_all(&b).await.unwrap();
+    }
+
+    /// Next packet; `None` = broker closed the connection.
+    async fn next(&mut self) -> Option<v4::Packet> {
+        use rumqttc::mqttbytes::Error;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            match v4::Packet::read(&mut self.buf, 16 << 20) {
+                Ok(p) => return Some(p),
+                Err(Error::InsufficientBytes(_)) => {}
+                Err(e) => panic!("the broker sent an unreadable 3.1.1 packet: {e}"),
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), self.io.read(&mut chunk))
+                .await
+                .expect("nothing from the broker");
+            match n {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+    }
+
+    async fn publish(&mut self, topic: &str, qos: QoS4, pkid: u16, payload: Vec<u8>) {
+        let mut p = v4::Publish::new(topic, qos, payload);
+        p.pkid = pkid;
+        self.send(v4::Packet::Publish(p)).await;
+    }
+}
+
+/// 3.1.1 Agent: CONNECT -> CONNACK 0, SUBSCRIBE `<topic>/#` -> granted QoS 1.
+async fn agent_3_1_1(env: &Env, eid: &str) -> Raw4 {
+    let mut c = Raw4::connect(env, &format!("c-{eid}"), None).await;
+    let Some(v4::Packet::ConnAck(ack)) = c.next().await else {
+        panic!("expected a CONNACK");
+    };
+    assert_eq!(ack.code, v4::ConnectReturnCode::Success);
+    assert!(!ack.session_present);
+    let mut sub = v4::Subscribe::new(format!("usp/agent/{eid}/#"), QoS4::AtLeastOnce);
+    sub.pkid = 1;
+    c.send(v4::Packet::Subscribe(sub)).await;
+    let Some(v4::Packet::SubAck(ack)) = c.next().await else {
+        panic!("expected a SUBACK");
+    };
+    assert_eq!(
+        ack.return_codes,
+        vec![v4::SubscribeReasonCode::Success(QoS4::AtLeastOnce)]
+    );
+    c
+}
+
+#[tokio::test]
+async fn a_3_1_1_agent_gets_replies_with_reply_to_in_the_topic_name() {
+    let mut env = Env::start(MqttBrokerConfig::default()).await;
+    let topic = "usp/agent/os::A";
+    let mut agent = agent_3_1_1(&env, "os::A").await;
+
+    // Wildcard not ending in `/#` of a plain topic, shared -> 0x80.
+    let mut sub = v4::Subscribe::new("usp/+/x", QoS4::AtLeastOnce);
+    sub.pkid = 2;
+    sub.filters.push(v4::SubscribeFilter::new(
+        "$share/g/t".into(),
+        QoS4::AtMostOnce,
+    ));
+    sub.filters
+        .push(v4::SubscribeFilter::new("/#".into(), QoS4::AtMostOnce));
+    agent.send(v4::Packet::Subscribe(sub)).await;
+    let Some(v4::Packet::SubAck(ack)) = agent.next().await else {
+        panic!("expected a SUBACK");
+    };
+    assert_eq!(
+        (ack.pkid, ack.return_codes),
+        (2, vec![v4::SubscribeReasonCode::Failure; 3])
+    );
+
+    // Not named yet (no user property in 3.1.1) -> nothing to send to.
+    assert!(env.broker.send("os::A", vec![1]).await.is_err());
+
+    // Record -> Controller topic + `/reply-to=<own topic, %2F>` (R-MQTT.24).
+    let name = format!("{CTRL_TOPIC}/reply-to=usp%2Fagent%2Fos::A");
+    agent
+        .publish(&name, QoS4::AtLeastOnce, 7, hello("os::A", topic))
+        .await;
+    let Some(v4::Packet::PubAck(ack)) = agent.next().await else {
+        panic!("expected a PUBACK");
+    };
+    assert_eq!(ack.pkid, 7);
+    let got = env.inbound().await;
+    assert_eq!(got.topic, CTRL_TOPIC);
+    assert_eq!(got.reply_to.as_deref(), Some("mqtt:os::A"));
+    assert_eq!(got.sender.as_deref(), Some("os::A"));
+
+    // Controller -> Agent topic + `/reply-to=<Controller topic, %2F>`, no properties.
+    env.broker.send("os::A", vec![9, 9, 9]).await.unwrap();
+    let Some(v4::Packet::Publish(p)) = agent.next().await else {
+        panic!("expected a PUBLISH");
+    };
+    assert_eq!(
+        p.topic,
+        "usp/agent/os::A/reply-to=usp%2Fcontroller%2Fdhonomos"
+    );
+    assert_eq!(p.qos, QoS4::AtLeastOnce);
+    assert!(p.pkid != 0 && !p.retain);
+    assert_eq!(&p.payload[..], &[9, 9, 9]);
+    agent
+        .send(v4::Packet::PubAck(v4::PubAck::new(p.pkid)))
+        .await;
+
+    // Keep alive + unsubscribe answered in 3.1.1 form.
+    agent.send(v4::Packet::PingReq).await;
+    assert_eq!(agent.next().await, Some(v4::Packet::PingResp));
+    let mut unsub = v4::Unsubscribe::new("usp/agent/os::A/#");
+    unsub.pkid = 3;
+    agent.send(v4::Packet::Unsubscribe(unsub)).await;
+    assert_eq!(
+        agent.next().await,
+        Some(v4::Packet::UnsubAck(v4::UnsubAck::new(3)))
+    );
+    let e = env.broker.send("os::A", vec![1]).await.unwrap_err();
+    assert!(e.to_string().contains("not subscribed"), "{e}");
+
+    // Same Agent again -> old connection just closed (no DISCONNECT in 3.1.1).
+    let mut again = agent_3_1_1(&env, "os::A").await;
+    again
+        .publish(&name, QoS4::AtMostOnce, 0, hello("os::A", topic))
+        .await;
+    loop {
+        let got = env.inbound().await;
+        if !got.payload.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(agent.next().await, None);
+    env.broker.send("os::A", vec![4]).await.unwrap();
+    let Some(v4::Packet::Publish(p)) = again.next().await else {
+        panic!("expected a PUBLISH");
+    };
+    assert_eq!(&p.payload[..], &[4]);
+}
+
+#[tokio::test]
+async fn a_3_1_1_publish_without_reply_to_is_dropped() {
+    let mut env = Env::start(MqttBrokerConfig::default()).await;
+    let mut agent = agent_3_1_1(&env, "os::A").await;
+
+    // R-MQTT.26a: no reply-to -> dropped; QoS 1 still acked (no resend).
+    agent
+        .publish(
+            CTRL_TOPIC,
+            QoS4::AtLeastOnce,
+            3,
+            hello("os::A", "usp/agent/os::A"),
+        )
+        .await;
+    assert_eq!(
+        agent.next().await,
+        Some(v4::Packet::PubAck(v4::PubAck::new(3)))
+    );
+    agent
+        .publish(
+            &format!("{CTRL_TOPIC}/reply-to="),
+            QoS4::AtMostOnce,
+            0,
+            hello("os::A", "usp/agent/os::A"),
+        )
+        .await;
+    // Reply-to too long for the reply's Topic Name (65500 + 10 + 27 > 65535) -> same.
+    agent
+        .publish(
+            &format!("{CTRL_TOPIC}/reply-to={}", "r".repeat(65_500)),
+            QoS4::AtLeastOnce,
+            5,
+            hello("os::A", "usp/agent/os::A"),
+        )
+        .await;
+    assert_eq!(
+        agent.next().await,
+        Some(v4::Packet::PubAck(v4::PubAck::new(5)))
+    );
+    env.no_inbound().await;
+    // Nothing learned: Agent not named, no reply topic.
+    assert!(env.broker.send("os::A", vec![1]).await.is_err());
+    agent.send(v4::Packet::PingReq).await;
+    assert_eq!(agent.next().await, Some(v4::Packet::PingResp));
+
+    // Refused topic: no PUBACK reason code in 3.1.1 -> connection closed.
+    agent
+        .publish(
+            "usp/elsewhere/reply-to=usp%2Fagent%2Fos::A",
+            QoS4::AtLeastOnce,
+            4,
+            hello("os::A", "usp/agent/os::A"),
+        )
+        .await;
+    assert_eq!(agent.next().await, None);
+    env.no_inbound().await;
+}
+
+#[tokio::test]
+async fn a_3_1_1_connect_is_answered_with_3_1_1_return_codes() {
+    let env = Env::start(MqttBrokerConfig {
+        login: Some(("agent".into(), "invented-secret".into())),
+        ..MqttBrokerConfig::default()
+    })
+    .await;
+    // Wrong password -> return code 4, then closed.
+    let mut c = Raw4::connect(&env, "c", Some(("agent", "wrong"))).await;
+    assert_eq!(
+        c.next().await,
+        Some(v4::Packet::ConnAck(v4::ConnAck::new(
+            v4::ConnectReturnCode::BadUserNamePassword,
+            false
+        )))
+    );
+    assert_eq!(c.next().await, None);
+    // Right one, clean session 0 -> accepted, nothing kept (session present 0).
+    let mut connect = v4::Connect::new("c");
+    connect.clean_session = false;
+    connect.set_login("agent", "invented-secret");
+    let mut c = Raw4::open(&env, connect).await;
+    assert_eq!(
+        c.next().await,
+        Some(v4::Packet::ConnAck(v4::ConnAck::new(
+            v4::ConnectReturnCode::Success,
+            false
+        )))
+    );
+    // Broken 3.1.1 CONNECT -> closed without CONNACK.
+    let mut io = tokio::net::TcpStream::connect(env.addr).await.unwrap();
+    io.write_all(&[
+        0x10, 0x0C, 0x00, 0x04, b'M', b'Q', b'T', b'T', 0x04, 0x02, 0x00, 0x3C, 0x00, 0x05,
+    ])
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    io.read_to_end(&mut got).await.unwrap();
+    assert!(got.is_empty());
 }

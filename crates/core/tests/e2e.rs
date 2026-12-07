@@ -6,10 +6,14 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
+use dhonomos_core::task::TimeWindowSpec;
 use dhonomos_core::{CpeCredentials, CwmpBackend, TaskKind};
 use dhonomos_cwmp_codec::{
-    Body, CwmpNamespace, DownloadResponse, Envelope, GetParameterValuesResponse, ParameterValue,
-    RebootResponse, Rpc, TransferComplete, TransferFault,
+    AllQueuedTransfer, Body, CancelTransferResponse, ChangeDUStateResponse, CwmpNamespace,
+    DUStateChangeComplete, DeploymentUnitFault, DownloadResponse, Envelope,
+    GetAllQueuedTransfersResponse, GetParameterValuesResponse, InstallOp, OpResult, ParameterValue,
+    RebootResponse, Rpc, ScheduleDownloadResponse, ScheduleInformResponse, TransferComplete,
+    TransferFault, UninstallOp, UpdateOp, UploadResponse,
 };
 use dhonomos_cwmp_server::{AcsServer, AuthMode, Config, bind};
 use dhonomos_store::{CwmpIdentity, DEFAULT_TENANT, NewTask, Store, TaskState};
@@ -781,6 +785,534 @@ async fn download_completes_with_transfer_complete_in_a_later_session() {
         .map(|e| e.kind)
         .collect();
     assert!(kinds.contains(&"transfer_complete".to_owned()));
+}
+
+/// TransferComplete for `task` in a new session -> 204 after it.
+async fn report_transfer_complete(addr: SocketAddr, task: uuid::Uuid) {
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let tc = Envelope::rpc(
+        CwmpNamespace::V1_0,
+        "tc1",
+        TransferComplete {
+            command_key: task.simple().to_string(),
+            fault: TransferFault::default(),
+            start_time: "2026-12-03T00:00:00Z".into(),
+            complete_time: "2026-12-03T00:01:00Z".into(),
+        },
+    );
+    let (_, resp) = cpe.post(tc.encode().into_bytes()).await;
+    assert!(matches!(rpc(&resp), Rpc::TransferCompleteResponse(_)));
+    let (status, _) = cpe.post(Vec::new()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// CW-05: ScheduleDownload carries the windows, waits, TransferComplete ends it.
+#[tokio::test]
+async fn schedule_download_waits_for_transfer_complete() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let task = enqueue(
+        &store,
+        device,
+        TaskKind::ScheduleDownload {
+            file_id: None,
+            file_type: "1 Firmware Upgrade Image".into(),
+            url: "http://files/fw.bin".into(),
+            username: String::new(),
+            password: String::new(),
+            file_size: 0,
+            target_file_name: String::new(),
+            time_windows: vec![
+                TimeWindowSpec {
+                    start: 0,
+                    end: 600,
+                    mode: "3 When Idle".into(),
+                    user_message: String::new(),
+                    max_retries: -1,
+                },
+                TimeWindowSpec {
+                    start: 3600,
+                    end: 7200,
+                    mode: "1 At Any Time".into(),
+                    user_message: "night".into(),
+                    max_retries: 2,
+                },
+            ],
+        },
+    )
+    .await;
+
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    let Rpc::ScheduleDownload(sd) = rpc(&req) else {
+        panic!("expected ScheduleDownload")
+    };
+    assert_eq!(sd.command_key, task.simple().to_string());
+    assert_eq!(sd.url, "http://files/fw.bin");
+    let windows: Vec<_> = sd
+        .time_window_list
+        .iter()
+        .map(|w| {
+            (
+                w.window_start,
+                w.window_end,
+                w.window_mode.as_str(),
+                w.user_message.as_str(),
+                w.max_retries,
+            )
+        })
+        .collect();
+    assert_eq!(
+        windows,
+        [
+            (0, 600, "3 When Idle", "", -1),
+            (3600, 7200, "1 At Any Time", "night", 2)
+        ]
+    );
+    // No Status in the response -> always waiting.
+    let (status, _) = cpe
+        .reply(req.as_ref().unwrap(), ScheduleDownloadResponse {})
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let t = store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Running);
+    assert!(t.result.is_some());
+
+    report_transfer_complete(addr, task).await;
+    assert_eq!(
+        store.get_task(task).await.unwrap().unwrap().state,
+        TaskState::Succeeded
+    );
+}
+
+/// CW-05: CancelTransfer names the waiting Download by its CommandKey -> Download failed.
+#[tokio::test]
+async fn cancel_transfer_fails_the_waiting_download() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let download = enqueue(
+        &store,
+        device,
+        TaskKind::Download {
+            file_id: None,
+            file_type: "1 Firmware Upgrade Image".into(),
+            url: "http://files/fw.bin".into(),
+            username: String::new(),
+            password: String::new(),
+            file_size: 0,
+            target_file_name: String::new(),
+            sha256: String::new(),
+            delay_seconds: 600,
+        },
+    )
+    .await;
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    assert!(matches!(rpc(&req), Rpc::Download(_)));
+    let resp = DownloadResponse {
+        status: 1,
+        ..DownloadResponse::default()
+    };
+    cpe.reply(req.as_ref().unwrap(), resp).await;
+    let t = store.get_task(download).await.unwrap().unwrap();
+    assert_eq!(
+        dhonomos_core::task::cancel_target_error(Some(&t), device),
+        None
+    );
+
+    let cancel = enqueue(&store, device, TaskKind::CancelTransfer { task: download }).await;
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    let Rpc::CancelTransfer(ct) = rpc(&req) else {
+        panic!("expected CancelTransfer")
+    };
+    assert_eq!(ct.command_key, download.simple().to_string());
+    let (status, _) = cpe
+        .reply(req.as_ref().unwrap(), CancelTransferResponse {})
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let t = store.get_task(download).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Failed);
+    assert_eq!(
+        t.error.as_deref(),
+        Some(format!("cancelled on the device by task {cancel}").as_str())
+    );
+    let c = store.get_task(cancel).await.unwrap().unwrap();
+    assert_eq!(c.state, TaskState::Succeeded);
+    assert_eq!(
+        c.result,
+        Some(serde_json::json!({ "cancelled": download.to_string() }))
+    );
+}
+
+/// CW-05: CancelTransfer after TransferComplete -> cancel task succeeds, says so.
+#[tokio::test]
+async fn cancel_transfer_after_transfer_complete_notes_it() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let upload = enqueue(
+        &store,
+        device,
+        TaskKind::Upload {
+            file_type: "1 Vendor Configuration File".into(),
+            url: "http://files/up".into(),
+            username: String::new(),
+            password: String::new(),
+            delay_seconds: 0,
+        },
+    )
+    .await;
+    // Cancel queued while the upload waits; device finishes before it is sent.
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    assert!(matches!(rpc(&req), Rpc::Upload(_)));
+    let resp = UploadResponse {
+        status: 1,
+        ..UploadResponse::default()
+    };
+    cpe.reply(req.as_ref().unwrap(), resp).await;
+    let cancel = enqueue(&store, device, TaskKind::CancelTransfer { task: upload }).await;
+    // Same session: TransferComplete first, then the cancel goes out.
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let tc = Envelope::rpc(
+        CwmpNamespace::V1_0,
+        "tc1",
+        TransferComplete {
+            command_key: upload.simple().to_string(),
+            fault: TransferFault::default(),
+            start_time: String::new(),
+            complete_time: String::new(),
+        },
+    );
+    cpe.post(tc.encode().into_bytes()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    assert!(matches!(rpc(&req), Rpc::CancelTransfer(_)));
+    cpe.reply(req.as_ref().unwrap(), CancelTransferResponse {})
+        .await;
+
+    assert_eq!(
+        store.get_task(upload).await.unwrap().unwrap().state,
+        TaskState::Succeeded
+    );
+    let c = store.get_task(cancel).await.unwrap().unwrap();
+    assert_eq!(c.state, TaskState::Succeeded);
+    assert_eq!(
+        c.result,
+        Some(serde_json::json!({
+            "cancelled": null,
+            "note": format!("task {upload} had already finished"),
+        }))
+    );
+}
+
+/// CW-05: GetAllQueuedTransfers -> list in the task result.
+#[tokio::test]
+async fn get_queued_transfers_stores_the_list() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let task = enqueue(&store, device, TaskKind::GetQueuedTransfers).await;
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    assert!(matches!(rpc(&req), Rpc::GetAllQueuedTransfers(_)));
+    let resp = GetAllQueuedTransfersResponse {
+        transfer_list: vec![AllQueuedTransfer {
+            command_key: "abc".into(),
+            state: 2,
+            is_download: true,
+            file_type: "1 Firmware Upgrade Image".into(),
+            file_size: 1024,
+            target_file_name: "fw.bin".into(),
+        }],
+    };
+    let (status, _) = cpe.reply(req.as_ref().unwrap(), resp).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let t = store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Succeeded);
+    assert_eq!(
+        t.result,
+        Some(serde_json::json!({ "transfers": [{
+            "command_key": "abc",
+            "state": 2,
+            "is_download": true,
+            "file_type": "1 Firmware Upgrade Image",
+            "file_size": 1024,
+            "target_file_name": "fw.bin",
+        }] }))
+    );
+}
+
+/// CW-05: ScheduleInform carries DelaySeconds + CommandKey, response -> succeeded.
+#[tokio::test]
+async fn schedule_inform_sends_delay_and_key() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let task = enqueue(
+        &store,
+        device,
+        TaskKind::ScheduleInform { delay_seconds: 30 },
+    )
+    .await;
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    let Rpc::ScheduleInform(si) = rpc(&req) else {
+        panic!("expected ScheduleInform")
+    };
+    assert_eq!(si.delay_seconds, 30);
+    assert_eq!(si.command_key, task.simple().to_string());
+    let (status, _) = cpe
+        .reply(req.as_ref().unwrap(), ScheduleInformResponse {})
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        store.get_task(task).await.unwrap().unwrap().state,
+        TaskState::Succeeded
+    );
+}
+
+/// One attempt -> a failure ends the task (no re-send in the reporting session).
+async fn enqueue_once(store: &Store, device: uuid::Uuid, kind: TaskKind) -> uuid::Uuid {
+    let (k, payload) = kind.to_row();
+    let mut t = NewTask::new(DEFAULT_TENANT, device, k, payload);
+    t.max_attempts = 1;
+    store.enqueue_task(&t).await.unwrap().0
+}
+
+/// One OpResultStruct, fault 0 = success.
+fn du_op_result(uuid: &str, fault_code: u32, fault_string: Option<&str>) -> OpResult {
+    OpResult {
+        uuid: uuid.into(),
+        deployment_unit_ref: "Device.SoftwareModules.DeploymentUnit.1".into(),
+        version: "1.0".into(),
+        current_state: "Installed".into(),
+        resolved: true,
+        execution_unit_ref_list: String::new(),
+        start_time: "2026-12-03T00:00:00Z".into(),
+        complete_time: "2026-12-03T00:01:00Z".into(),
+        fault: DeploymentUnitFault {
+            fault_code,
+            fault_string: fault_string.map(str::to_owned),
+        },
+    }
+}
+
+/// Session 1: ChangeDUState out, response -> waiting. Returns the operation sent.
+async fn send_change_du_state(
+    store: &Store,
+    addr: SocketAddr,
+    task: uuid::Uuid,
+) -> dhonomos_cwmp_codec::DuOperation {
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let (_, req) = cpe.post(Vec::new()).await;
+    let Rpc::ChangeDUState(c) = rpc(&req) else {
+        panic!("expected ChangeDUState")
+    };
+    assert_eq!(c.command_key, task.simple().to_string());
+    assert_eq!(c.operations.len(), 1);
+    let op = c.operations[0].clone();
+    let (status, _) = cpe
+        .reply(req.as_ref().unwrap(), ChangeDUStateResponse {})
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let t = store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Running);
+    assert!(t.result.is_some());
+    op
+}
+
+/// Later session: DUStateChangeComplete with `results`, CommandKey `key`.
+async fn report_du_state_change_complete(addr: SocketAddr, key: &str, results: Vec<OpResult>) {
+    let mut cpe = Cpe::connect(addr).await;
+    cpe.post(INFORM.to_vec()).await;
+    let du = Envelope::rpc(
+        CwmpNamespace::V1_0,
+        "du1",
+        DUStateChangeComplete {
+            results,
+            command_key: key.into(),
+        },
+    );
+    let (_, resp) = cpe.post(du.encode().into_bytes()).await;
+    assert!(matches!(rpc(&resp), Rpc::DUStateChangeCompleteResponse(_)));
+    let (status, _) = cpe.post(Vec::new()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+/// CW-14: install_du -> ChangeDUState(InstallOp), waits, DUStateChangeComplete ends it.
+#[tokio::test]
+async fn install_du_completes_with_du_state_change_complete() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let task = enqueue(
+        &store,
+        device,
+        TaskKind::InstallDu {
+            file_id: None,
+            url: "http://files/app.ipk".into(),
+            username: String::new(),
+            password: String::new(),
+            uuid: String::new(),
+            execution_env: "Device.SoftwareModules.ExecEnv.1".into(),
+        },
+    )
+    .await;
+    let op = send_change_du_state(&store, addr, task).await;
+    assert_eq!(
+        op,
+        dhonomos_cwmp_codec::DuOperation::Install(InstallOp {
+            url: "http://files/app.ipk".into(),
+            uuid: None,
+            username: None,
+            password: None,
+            execution_env_ref: Some("Device.SoftwareModules.ExecEnv.1".into()),
+        })
+    );
+
+    report_du_state_change_complete(
+        addr,
+        &task.simple().to_string(),
+        vec![du_op_result("u-1", 0, None)],
+    )
+    .await;
+    let t = store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Succeeded);
+    let expected = serde_json::json!([{
+        "uuid": "u-1",
+        "deployment_unit_ref": "Device.SoftwareModules.DeploymentUnit.1",
+        "version": "1.0",
+        "current_state": "Installed",
+        "resolved": true,
+        "fault_code": 0,
+        "fault_string": "",
+    }]);
+    assert_eq!(t.result, Some(serde_json::json!({ "results": expected })));
+    let event = store
+        .list_events(device, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "du_state_change_complete")
+        .unwrap();
+    assert_eq!(
+        event.detail,
+        serde_json::json!({ "command_key": task.simple().to_string(), "results": expected })
+    );
+}
+
+/// CW-14: a failed OpResult -> task error "<code> <string>".
+#[tokio::test]
+async fn a_failed_update_du_reports_the_fault() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let task = enqueue_once(
+        &store,
+        device,
+        TaskKind::UpdateDu {
+            uuid: "u-1".into(),
+            file_id: None,
+            url: String::new(),
+            username: String::new(),
+            password: String::new(),
+            version: "2.0".into(),
+        },
+    )
+    .await;
+    let op = send_change_du_state(&store, addr, task).await;
+    assert_eq!(
+        op,
+        dhonomos_cwmp_codec::DuOperation::Update(UpdateOp {
+            uuid: Some("u-1".into()),
+            version: Some("2.0".into()),
+            url: None,
+            username: None,
+            password: None,
+        })
+    );
+
+    report_du_state_change_complete(
+        addr,
+        &task.simple().to_string(),
+        vec![du_op_result(
+            "u-1",
+            9017,
+            Some("Deployment Unit to update not found"),
+        )],
+    )
+    .await;
+    let t = store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Failed);
+    assert_eq!(
+        t.error.as_deref(),
+        Some("9017 Deployment Unit to update not found")
+    );
+}
+
+/// CW-14: uninstall_du sends the UUID; no results back -> error.
+#[tokio::test]
+async fn uninstall_du_sends_the_uuid() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    let task = enqueue_once(
+        &store,
+        device,
+        TaskKind::UninstallDu {
+            uuid: "u-1".into(),
+            version: String::new(),
+            execution_env: String::new(),
+        },
+    )
+    .await;
+    let op = send_change_du_state(&store, addr, task).await;
+    assert_eq!(
+        op,
+        dhonomos_cwmp_codec::DuOperation::Uninstall(UninstallOp {
+            uuid: "u-1".into(),
+            version: None,
+            execution_env_ref: None,
+        })
+    );
+
+    report_du_state_change_complete(addr, &task.simple().to_string(), Vec::new()).await;
+    let t = store.get_task(task).await.unwrap().unwrap();
+    assert_eq!(t.state, TaskState::Failed);
+    assert_eq!(
+        t.error.as_deref(),
+        Some("DUStateChangeComplete has no results")
+    );
+    let kinds: Vec<_> = store
+        .list_events(device, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.kind)
+        .collect();
+    assert!(kinds.contains(&"du_state_change_complete".to_owned()));
+}
+
+/// CW-14: CommandKey not a task -> event with results only.
+#[tokio::test]
+async fn untracked_du_state_change_complete_only_records_the_event() {
+    let (_c, store, addr) = setup(Duration::from_millis(300)).await;
+    let device = known_device(&store, addr).await;
+    report_du_state_change_complete(addr, "device-own", vec![du_op_result("u-9", 0, None)]).await;
+    let event = store
+        .list_events(device, 20)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "du_state_change_complete")
+        .unwrap();
+    assert_eq!(event.detail["command_key"], "device-own");
+    assert_eq!(event.detail["results"][0]["uuid"], "u-9");
 }
 
 #[tokio::test]
@@ -1814,10 +2346,12 @@ async fn udp_connection_request_through_stun() {
         tx,
         Some(dhonomos_core::nat::stun_passwords(secret.clone())),
     ));
+    let sources = dhonomos_core::nat::BindingSources::default();
     tokio::spawn(dhonomos_core::nat::record_bindings(
         store.clone(),
         DEFAULT_TENANT,
         rx,
+        sources.clone(),
     ));
 
     // CPE binds from its CR port -> learns its address.
@@ -1868,7 +2402,7 @@ async fn udp_connection_request_through_stun() {
         Duration::from_millis(500),
     )
     .with_address_policy(dhonomos_cwmp_server::AddressPolicy::permit_all())
-    .with_udp(stun.clone());
+    .with_udp(stun.clone(), sources);
     let outcome = waker.wake(device).await;
     assert_eq!(
         outcome,

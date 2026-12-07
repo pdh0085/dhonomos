@@ -68,7 +68,7 @@ pub struct Waker {
     timeout: Duration,
     secrets: Option<std::sync::Arc<crate::secrets::SecretBox>>,
     usp: Option<crate::usp::UspService>,
-    udp: Option<Arc<UdpSocket>>,
+    udp: Option<(Arc<UdpSocket>, crate::nat::BindingSources)>,
     xmpp: Option<XmppServer>,
     xmpp_timeout: Duration,
     policy: Arc<AddressPolicy>,
@@ -136,8 +136,9 @@ impl Waker {
     }
 
     /// UDP CRs from `socket` to CPEs behind NAT (CW-08).
-    pub fn with_udp(mut self, socket: Arc<UdpSocket>) -> Self {
-        self.udp = Some(socket);
+    /// Source address = `sources` entry of the device (where its binding went), else by route.
+    pub fn with_udp(mut self, socket: Arc<UdpSocket>, sources: crate::nat::BindingSources) -> Self {
+        self.udp = Some((socket, sources));
         self
     }
 
@@ -281,14 +282,14 @@ impl Waker {
             return outcome;
         }
         let udp = match &self.udp {
-            Some(socket) => self
+            Some((socket, sources)) => self
                 .store
                 .udp_cr_address(device)
                 .await
                 .ok()
                 .flatten()
                 .and_then(|(a, _)| a.parse::<SocketAddr>().ok())
-                .map(|a| (socket.clone(), a)),
+                .map(|a| (socket.clone(), sources, a)),
             None => None,
         };
         let url = url.filter(|u| !u.is_empty());
@@ -313,7 +314,7 @@ impl Waker {
                 Err(e) => http_error = Some(e.to_string()),
             }
         }
-        if let Some((socket, addr)) = udp {
+        if let Some((socket, sources, addr)) = udp {
             if !self.policy.permits(addr.ip()) {
                 return WakeOutcome::Failed(format!(
                     "UDP connection request: address not permitted: {}",
@@ -323,7 +324,11 @@ impl Waker {
             let (user, pass) = creds
                 .as_ref()
                 .map_or(("", ""), |c| (c.username.as_str(), c.password.as_str()));
-            return match dhonomos_cwmp_server::udpcr::send(&socket, addr, user, pass).await {
+            // Read now, not before HTTP: binding may move during the HTTP try.
+            let from = sources.get(device);
+            return match dhonomos_cwmp_server::udpcr::send_from(&socket, from, addr, user, pass)
+                .await
+            {
                 Ok(()) => WakeOutcome::SentUdp,
                 Err(e) => WakeOutcome::Failed(format!("UDP connection request: {e}")),
             };

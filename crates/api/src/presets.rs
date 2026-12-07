@@ -10,7 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use dhonomos_core::secrets::redact_preset;
+use dhonomos_core::secrets::{mark_named_preset_secrets, redact_preset};
 use dhonomos_core::{MatchContext, Preset, Presets, SecretError};
 use dhonomos_cwmp_codec::EventCode;
 use dhonomos_store::{PresetWrite, StoredPreset};
@@ -245,6 +245,8 @@ async fn save(
     let Json(req) = body.map_err(|e| unprocessable(e.body_text()))?;
     let preset = checked(&name, req.definition)?;
     let mut definition = serde_json::to_value(&preset).unwrap_or_default();
+    // Secret by name -> sealed even without the caller's flag (ADR-116).
+    mark_named_preset_secrets(&mut definition);
     let actor = crate::actor(&s);
     // Secrets bound to the row -> choose its ID before sealing.
     let current = s
@@ -454,6 +456,8 @@ async fn import(
     let mut writes = Vec::new();
     for p in &checked_list {
         let mut definition = serde_json::to_value(p).unwrap_or_default();
+        // Before the "unchanged" check -> unflagged secret counts as a given secret there too.
+        mark_named_preset_secrets(&mut definition);
         let existing = current.get(&p.name);
         // Secrets not comparable (each sealing differs) -> given secret = updated.
         // Else compare the documents without secrets.
@@ -609,7 +613,9 @@ async fn dry_run(
         protocol: &d.protocol,
     };
     let presets = match req.draft {
-        Some(draft) => {
+        Some(mut draft) => {
+            // Secret by name -> masked in the output like a flagged one.
+            mark_named_preset_secrets(&mut draft);
             let name = draft
                 .get("name")
                 .and_then(Value::as_str)

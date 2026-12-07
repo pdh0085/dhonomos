@@ -162,6 +162,8 @@ path or query parameter (plain text). Times are RFC 3339 strings, IDs are UUIDs.
         crate::wg_hub::hub_state,
         crate::wg_hub::public_key,
         crate::wg_hub::status,
+        crate::broker_auth::authn,
+        crate::broker_auth::authz,
         crate::auth::list_users,
         crate::auth::create_user,
         crate::auth::update_user,
@@ -195,6 +197,7 @@ path or query parameter (plain text). Times are RFC 3339 strings, IDs are UUIDs.
         (name = "audit", description = "Audit trail"),
         (name = "wireguard", description = "WireGuard hubs, overlay networks and their members"),
         (name = "wireguard-hub", description = "Called by dhonomos-wg-hub with a hub token"),
+        (name = "mqtt-broker-auth", description = "Called by EMQX (HTTP authentication and authorization) with the shared broker secret"),
         (name = "auth", description = "Login, logout, the current caller"),
         (name = "users", description = "Operator accounts and API keys"),
         (name = "settings", description = "The server's configuration"),
@@ -252,6 +255,11 @@ const PUBLIC: &[(&str, &str)] = &[
 /// Operations of the hub process, with its hub token (no user role).
 fn hub_route(path: &str) -> bool {
     path.starts_with("/api/v1/wg-hub/")
+}
+
+/// Operations EMQX calls with the shared broker secret (no user role).
+fn broker_route(path: &str) -> bool {
+    path.starts_with("/api/v1/mqtt/emqx/")
 }
 
 /// Operations without DB access.
@@ -317,12 +325,27 @@ impl Modify for Common {
                     .build(),
             ),
         );
+        components.add_security_scheme(
+            "broker_secret",
+            SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                "X-Dhonomos-Broker-Secret",
+                "The shared secret the server runs with in EMQX mode; only the \
+                 `mqtt-broker-auth` operations accept it",
+            ))),
+        );
         for (path, item) in api.paths.paths.iter_mut() {
             for (method, op) in operations_mut(item) {
                 let key = (method.as_str(), path.as_str());
                 let responses = &mut op.responses.responses;
                 if PUBLIC.contains(&key) {
                     op.security = Some(Vec::new());
+                } else if broker_route(path) {
+                    responses
+                        .entry("401".into())
+                        .or_insert_with(|| error("No broker secret, or a wrong one"));
+                    responses.entry("429".into()).or_insert_with(|| {
+                        error("Too many wrong secrets from this address; see `Retry-After`")
+                    });
                 } else if hub_route(path) {
                     responses
                         .entry("401".into())
@@ -347,7 +370,8 @@ impl Modify for Common {
                         error("Too many requests from this caller; see `Retry-After`")
                     });
                 }
-                if !NO_STORAGE.contains(&key) {
+                // Broker routes: DB error -> 200 deny, no 503 (fail closed).
+                if !NO_STORAGE.contains(&key) && !broker_route(path) {
                     responses
                         .entry("503".into())
                         .or_insert_with(|| error("The database is unavailable"));

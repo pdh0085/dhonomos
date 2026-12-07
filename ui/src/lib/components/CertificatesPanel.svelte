@@ -2,6 +2,7 @@
 	import { ago, api, ApiError, type AgentCertificate, type IssuedCertificate } from '$lib/api';
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import { m } from '$lib/messages';
+	import { formatTime, formatTimeFull } from '$lib/time';
 	import { session } from '$lib/session.svelte';
 
 	let { deviceId }: { deviceId: string } = $props();
@@ -105,11 +106,13 @@
 									</div>{/if}
 							</div>
 						</td>
-						<td class={cell} title={c.not_after} data-label={m.certs.expires}
-							>{new Date(c.not_after).toLocaleDateString()}</td
+						<td class={cell} title={formatTimeFull(c.not_after)} data-label={m.certs.expires}
+							>{formatTime(c.not_after)}</td
 						>
-						<td class="{cell} text-slate-500" title={c.issued_at} data-label={m.certs.issued}
-							>{ago(c.issued_at)} · {c.issued_by ?? '?'}</td
+						<td
+							class="{cell} text-slate-500"
+							title={formatTimeFull(c.issued_at)}
+							data-label={m.certs.issued}>{ago(c.issued_at)} · {c.issued_by ?? '?'}</td
 						>
 						<td class="{cell} text-right"
 							>{#if admin && c.state === 'valid'}<button

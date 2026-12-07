@@ -141,19 +141,25 @@ async fn series(
 )]
 async fn overview(State(s): State<Arc<AppState>>) -> Result<Json<Value>, ApiError> {
     let scope = crate::auth::caller_scope()?;
+    let overdue = crate::overdue_minutes(&s);
     let o = s
         .store
-        .overview(s.config.tenant_id, scope.as_deref())
+        .overview(s.config.tenant_id, scope.as_deref(), overdue)
         .await?;
     let alarms = s
         .store
         .active_alarm_counts(s.config.tenant_id, scope.as_deref())
         .await?;
-    Ok(Json(overview_json(&o, &alarms)))
+    Ok(Json(overview_json(&o, &alarms, overdue)))
 }
 
-/// Overview JSON + active alarm counts per severity.
-pub(crate) fn overview_json(o: &dhonomos_store::Overview, alarms: &[(String, i64)]) -> Value {
+/// Overview JSON + active alarm counts per severity; `overdue_minutes` = threshold the
+/// contact counts used.
+pub(crate) fn overview_json(
+    o: &dhonomos_store::Overview,
+    alarms: &[(String, i64)],
+    overdue_minutes: i64,
+) -> Value {
     let pairs = |v: &[(String, i64)]| {
         v.iter()
             .map(|(k, n)| (k.clone(), json!(n)))
@@ -162,6 +168,12 @@ pub(crate) fn overview_json(o: &dhonomos_store::Overview, alarms: &[(String, i64
     json!({
         "active": o.active,
         "online": { "m15": o.online.0, "h1": o.online.1, "d1": o.online.2 },
+        "contact": {
+            "on_time": o.contact.on_time,
+            "overdue": o.contact.overdue,
+            "never": o.contact.never,
+            "overdue_after_minutes": overdue_minutes,
+        },
         "by_protocol": pairs(&o.by_protocol),
         "by_status": pairs(&o.by_status),
         "sessions_per_minute": o.sessions_per_minute.iter()

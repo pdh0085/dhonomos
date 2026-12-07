@@ -166,6 +166,39 @@ BulkData Push! to the Agent. To keep Dhonomos from writing anything into Agents,
 `1 BOOT` presets, completion of asynchronous commands) then stop working; read section 4f of
 the operations guide first.
 
+### EMQX instead of Mosquitto (HTTP authentication)
+
+With an EMQX broker, EMQX asks Dhonomos at every connection and every publish/subscribe
+instead of Dhonomos pushing accounts. Set `DHONOMOS_USP_EMQX_AUTH_SECRET` (32 characters or
+more; not together with `--usp-dynsec`). Agent accounts are still issued with
+`POST /api/v1/devices/{id}/mqtt-credentials`; Dhonomos only stores them.
+
+In EMQX:
+- Authentication, HTTP backend: `POST https://<dhonomos>/api/v1/mqtt/emqx/authn`, body
+  `{"username": "${username}", "password": "${password}", "clientid": "${clientid}"}`, header
+  `X-Dhonomos-Broker-Secret: <the secret>`.
+- Authorization, HTTP source: `POST https://<dhonomos>/api/v1/mqtt/emqx/authz`, body
+  `{"username": "${username}", "clientid": "${clientid}", "topic": "${topic}", "action":
+  "${action}"}`, same header. Set `authorization.no_match = deny`.
+- Order of authorization sources: EMQX's default file source (`etc/acl.conf`) ends with
+  `{allow, all}.`. An HTTP source added after it is never asked: remove the file source or put
+  the HTTP source first.
+- The Controller account (`DHONOMOS_USP_MQTT_USERNAME`/`PASSWORD`) is answered by Dhonomos too;
+  with `DHONOMOS_USP_MQTT_HOST` set, both must be given and the password must not be empty (start
+  is refused otherwise).
+- Anything Dhonomos cannot judge (body not JSON or over 8 KiB, database or decryption error) is
+  answered `deny`, never a 4xx/5xx that EMQX would turn into `ignore`.
+- Unknown user names get `ignore`, so other EMQX authenticators still work for them.
+
+Tested with: EMQX 5.8.9 open-source edition (Apache-2.0; automated test
+`crates/api/tests/emqx.rs`). From 5.9.0, EMQX is under BSL 1.1 (single node free, clustering
+needs a commercial license). A refused publish from an MQTT 3.1.1 client is dropped silently
+(`authorization.deny_action` defaults to `ignore`; set `disconnect` to drop the client).
+
+Limits: EMQX authenticates only at connect time. A device put in quarantine stays connected
+until it reconnects; its publish/subscribe is refused once EMQX's authorization cache entry
+expires (1 minute by default). Keep the API reachable from EMQX only (internal network).
+
 ### WebSocket MTP (Agents connect to Dhonomos)
 
 Agents connect to `wss://<server>:7549/usp?eid=<EndpointID>` (subprotocol `v1.usp`). In
@@ -231,6 +264,19 @@ certificate is presented, and accepts connections without one.
 - The Controller connecting to an Agent's WebSocket server (`DHONOMOS_USP_WS_CLIENTS`, above)
   is independent of these settings.
 
+### Agents that trust Dhonomos on first use (TOFU)
+
+An Agent without the Controller's CA may accept Dhonomos on first use and give it only its
+Untrusted role. The device page then shows **Untrusted** (attribute `usp_trust`), and most
+requests fail with 7006 "permission denied". An operator raises the role from the
+Certificates tab (**Request role**): pick the device's challenge, read its instruction,
+enter the value (for example a passphrase printed on the device). On success Dhonomos also
+adds its certificate to the Agent (AddMyCertificate). Nothing is raised automatically.
+
+All USP TLS listeners (wss, STOMP, built-in MQTT) present one certificate. A CA-issued one is
+renewed every 90 days with a new key; for TOFU Agents prefer a long-lived certificate file
+(`DHONOMOS_USP_WS_TLS_CERT`/`KEY`) or run `add_my_certificate` after a renewal.
+
 ### Built-in MQTT broker
 
 Agents connect straight to Dhonomos over MQTT 5.0, no external broker. With a shared
@@ -278,7 +324,13 @@ In short:
 - The Controller knows at once when a connection ends (socket closed, no answer for 1.5 times
   the Keep Alive). The last contact time (`last_contact_at`) is the last time anything was
   received on that connection.
-- MQTT 3.1.1 clients are not accepted yet (planned).
+- MQTT 3.1.1 Agents are accepted too (MQTT 3.1 is not). 3.1.1 has no properties, so:
+  - the reply-to topic travels at the end of the PUBLISH topic as `/reply-to=<topic>` with
+    each `/` written `%2F` (TR-369 MQTT binding); a 3.1.1 PUBLISH without it is dropped;
+  - the Agent learns no topic from CONNACK: configure its topics on the device and let it
+    subscribe `<its topic>/#` (the only wildcard filter allowed, and only for 3.1.1);
+  - the EndpointID comes from the client certificate or the first Record (no user property);
+  - a connection replaced by a newer one of the same EndpointID is just closed.
 
 Trying it with an obuspa container (`deploy/obuspa/factory_reset_mqtt_broker.txt`):
 

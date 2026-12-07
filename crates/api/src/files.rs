@@ -246,7 +246,7 @@ pub(crate) async fn upload(
     if name.is_empty() || name.contains('/') || name.len() > 255 {
         return Err(ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "name must be 1-255 characters without '/'".into(),
+            "name must be 1-255 bytes without '/'".into(),
         ));
     }
     let id = Uuid::now_v7();

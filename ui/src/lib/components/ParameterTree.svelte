@@ -3,6 +3,7 @@
 	import { m } from '$lib/messages';
 	import { session } from '$lib/session.svelte';
 	import { isSecret, isWriteOnlySecret } from '$lib/secrets';
+	import { formatTimeFull } from '$lib/time';
 
 	let {
 		deviceId,
@@ -66,6 +67,8 @@
 	}
 
 	const tree = $derived(build(params, search));
+	// Same rule as build(): object rows (path ends in `.`) hold no value -> not counted.
+	const leafTotal = $derived(params.filter((p) => !p.path.endsWith('.')).length);
 	// Search active -> all matches open.
 	const isOpen = (path: string) => search.trim() !== '' || expanded.has(path);
 
@@ -213,7 +216,9 @@
 		placeholder={m.params.search}
 		class="w-full rounded border-slate-300 font-mono text-sm md:w-96"
 	/>
-	<span class="text-sm text-slate-500">{m.params.shown(tree.count, params.length)}</span>
+	<span class="text-sm text-slate-500"
+		>{search.trim() ? m.params.shown(tree.count, leafTotal) : m.params.count(leafTotal)}</span
+	>
 	<button
 		onclick={() => (expanded = new Set(allPaths(tree)))}
 		class="text-sm text-teal-800 hover:underline">{m.params.expandAll}</button
@@ -354,7 +359,7 @@
 						{#if errors[p.path]}<div class="text-xs text-red-700">{errors[p.path]}</div>{/if}
 					</div>
 					<span class="w-24 shrink-0 text-xs text-slate-400">{p.type ?? ''}</span>
-					<span class="w-20 shrink-0 text-xs text-slate-400" title={p.updated_at}
+					<span class="w-20 shrink-0 text-xs text-slate-400" title={formatTimeFull(p.updated_at)}
 						>{ago(p.updated_at)}</span
 					>
 					<span class="w-12 shrink-0 text-right">

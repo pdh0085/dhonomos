@@ -339,8 +339,22 @@ impl WgAnswer<'_> {
     }
 }
 
+/// Trigger of a [`WgRunner::start`] that may force a run past [`needs_run`]'s waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WgForce {
+    /// No forcing -> normal rules only.
+    No,
+    /// Plain boot: may come with lost config (factory reset + restore from backup)
+    /// -> forces, except on an unsupported membership (would only fail again, e.g. 9005).
+    Boot,
+    /// First contact, BOOTSTRAP, firmware change, USP boot subscription missing -> always forces.
+    ZeroTouch,
+}
+
 /// Whether `m` needs a run. Yes if any of:
-/// zero-touch trigger (incl. every boot of the device);
+/// [`WgForce::ZeroTouch`];
+/// [`WgForce::Boot`] + membership not unsupported (unsupported -> rules below, i.e. retry
+/// after [`RETRY_AFTER`] unless desired state changes);
 /// never run, or desired state != last run's (`psk`: its pre-shared key as
 /// [`WgRunner::psk_of`] opened it; cannot be opened -> left to the state);
 /// key rotation asked + member pending or applied (blocked, failed, unsupported -> wait below);
@@ -349,15 +363,20 @@ impl WgAnswer<'_> {
 fn needs_run(
     m: &WgDeviceMembership,
     psk: Result<Option<Zeroizing<String>>, ()>,
-    zero_touch: bool,
+    force: WgForce,
     now: OffsetDateTime,
 ) -> bool {
+    let forced = match force {
+        WgForce::ZeroTouch => true,
+        WgForce::Boot => m.device_state != "unsupported",
+        WgForce::No => false,
+    };
     let older_than = |age: Duration| m.device_checked_at.is_none_or(|at| now - at > age);
     let changed = psk.is_ok_and(|psk| {
         m.device_applied_hash.as_deref()
             != Some(desired_hash(&desired_of(m, psk, false, false)).as_str())
     });
-    zero_touch
+    forced
         || m.device_state == "pending"
         || (m.rotate_requested_at.is_some() && m.device_state == "applied")
         || changed
@@ -470,10 +489,8 @@ pub(crate) fn now_text() -> String {
 impl CwmpBackend {
     /// End of an Inform -> start a run on the device if needed. `at` = Inform's CurrentTime.
     /// Failures logged; the Inform goes on without the run.
-    pub(crate) async fn wg_inform(&self, device: &UpsertOutcome, zero_touch: bool, at: &str) {
-        self.wg
-            .start(device.id, &device.status, zero_touch, at)
-            .await;
+    pub(crate) async fn wg_inform(&self, device: &UpsertOutcome, force: WgForce, at: &str) {
+        self.wg.start(device.id, &device.status, force, at).await;
     }
 
     /// Task of a run ended -> its run goes on.
@@ -559,7 +576,7 @@ impl WgRunner {
     }
 
     /// Periodic sweep (USP): does any membership of the device need a run now?
-    /// Same as [`needs_run`] without a zero-touch trigger.
+    /// Same as [`needs_run`] without a forcing trigger.
     pub(crate) fn sweep_due(
         &self,
         memberships: &[WgDeviceMembership],
@@ -567,7 +584,7 @@ impl WgRunner {
     ) -> bool {
         memberships
             .iter()
-            .any(|m| needs_run(m, self.psk_of(m), false, now))
+            .any(|m| needs_run(m, self.psk_of(m), WgForce::No, now))
     }
 
     /// Member's pre-shared key as text, opened with the secrets key.
@@ -645,13 +662,7 @@ impl WgRunner {
     /// `status` = device's. `at` names the occurrence (Inform's CurrentTime, time of USP
     /// connect or boot).
     /// Failures logged. Returns whether a run is now in progress.
-    pub(crate) async fn start(
-        &self,
-        device: Uuid,
-        status: &str,
-        zero_touch: bool,
-        at: &str,
-    ) -> bool {
+    pub(crate) async fn start(&self, device: Uuid, status: &str, force: WgForce, at: &str) -> bool {
         // Tasks of non-active devices do not run -> a run would only fill the queue.
         if status != "active" {
             return false;
@@ -684,7 +695,7 @@ impl WgRunner {
             Ok((
                 memberships
                     .iter()
-                    .any(|m| needs_run(m, self.psk_of(m), zero_touch, now)),
+                    .any(|m| needs_run(m, self.psk_of(m), force, now)),
                 false,
             ))
         }

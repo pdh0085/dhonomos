@@ -9,6 +9,7 @@
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import Modal from '$lib/components/Modal.svelte';
 	import { m } from '$lib/messages';
+	import { formatTime, formatTimeFull } from '$lib/time';
 	import { session } from '$lib/session.svelte';
 
 	const admin = $derived(session.me?.role === 'admin');
@@ -167,7 +168,7 @@ alarms: []
 						>{/if}
 				</p>
 			{:else if settings?.updated_at}
-				<p class="mt-1 text-xs text-slate-500" title={settings.updated_at}>
+				<p class="mt-1 text-xs text-slate-500" title={formatTimeFull(settings.updated_at)}>
 					{m.alarmRules.updated(settings.updated_by, ago(settings.updated_at))}
 				</p>
 			{/if}
@@ -274,8 +275,8 @@ alarms: []
 					<li class="flex items-center justify-between gap-4 py-2">
 						<div>
 							<div>{v.actor ?? m.common.none}</div>
-							<div class="text-xs text-slate-500" title={v.at}>
-								{new Date(v.at).toLocaleString()} ({ago(v.at)})
+							<div class="text-xs text-slate-500" title={formatTimeFull(v.at)}>
+								{formatTime(v.at)} ({ago(v.at)})
 							</div>
 						</div>
 						{#if v.yaml !== null}

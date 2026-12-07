@@ -48,8 +48,10 @@ pub const CIPHERTEXT_PREFIX: &str = "enc:";
 /// Shown in place of a secret in API output + audit records.
 pub const REDACTED: &str = "********";
 
-/// Payload fields encrypted at rest.
-pub const SECRET_FIELDS: &[&str] = &["password"];
+/// Top-level payload fields encrypted at rest.
+/// `value` = `challenge_response` answer; no other task kind has a top-level `value`
+/// (SPV values are nested under `values`).
+pub const SECRET_FIELDS: &[&str] = &["password", "value"];
 
 /// Context (AAD part) of task payload ciphertexts.
 pub fn task_context(id: Uuid) -> String {
@@ -809,8 +811,62 @@ pub fn redact_preset(definition: &Value) -> Value {
     out
 }
 
+/// Leaf name endings of secret parameters. Same list as the UI (`ui/src/lib/secrets.ts`).
+const SECRET_NAME_SUFFIXES: &[&str] =
+    &["Password", "Passphrase", "PreSharedKey", "WEPKey", "Secret"];
+
+/// Parameter `path` is a secret by name: leaf (after the last `.`) ends with one of
+/// [`SECRET_NAME_SUFFIXES`], ASCII case-insensitive. `...PasswordRequired` -> not a secret.
+pub fn is_secret_name(path: &str) -> bool {
+    let leaf = path.rsplit('.').next().unwrap_or_default().as_bytes();
+    SECRET_NAME_SUFFIXES.iter().any(|suffix| {
+        let suffix = suffix.as_bytes();
+        leaf.len()
+            .checked_sub(suffix.len())
+            .and_then(|start| leaf.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    })
+}
+
+/// Input from the API: each `values[<i>]` entry with a secret name ([`is_secret_name`])
+/// and a string `value` -> `"secret": true`, also over a sent `false`.
+/// Why: caller (form, OSS/BSS) may omit the flag -> Wi-Fi key stored + shown in plain text.
+/// Run before the ciphertext check + sealing. Returns the number of entries changed.
+/// Other keys (`params`, top-level fields) untouched.
+pub fn mark_named_secrets(payload: &mut Value) -> usize {
+    let Some(Value::Array(values)) = payload.get_mut("values") else {
+        return 0;
+    };
+    let mut changed = 0;
+    for entry in values.iter_mut() {
+        let Some(e) = entry.as_object_mut() else {
+            continue;
+        };
+        let named = e
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(is_secret_name);
+        if named
+            && e.get("value").is_some_and(Value::is_string)
+            && e.get("secret") != Some(&Value::Bool(true))
+        {
+            e.insert("secret".into(), Value::Bool(true));
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// [`mark_named_secrets`] on the `payload` of every task in a preset `run` list.
+pub fn mark_named_preset_secrets(definition: &mut Value) -> usize {
+    run_payloads(definition)
+        .into_iter()
+        .map(|(_, payload)| mark_named_secrets(payload))
+        .sum()
+}
+
 /// Secret JSON values of a task payload + slot names (AAD part):
-/// `password`, `values[<index>].value` of entries with `"secret": true`.
+/// [`SECRET_FIELDS`], `values[<index>].value` of entries with `"secret": true`.
 fn secret_slots(payload: &mut Value) -> Vec<(String, &mut Value)> {
     let Some(obj) = payload.as_object_mut() else {
         return Vec::new();
@@ -1609,5 +1665,108 @@ mod tests {
             SecretBox::from_base64("c2hvcnQ=", "k").map(|_| ()),
             Err(SecretError::BadKey)
         );
+    }
+
+    #[test]
+    fn challenge_value_is_a_secret_field() {
+        let b = boxed(KEY, "k1");
+        let ctx = task_context(Uuid::now_v7());
+        let mut p = json!({"challenge_id": "c1", "value": "4711", "add_my_certificate": true});
+        assert!(has_plain_secret(&p));
+        assert_eq!(redact_secrets(&p)["value"], REDACTED);
+        assert_eq!(redact_secrets(&p)["challenge_id"], "c1");
+        b.encrypt_fields(&mut p, &ctx)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!p.to_string().contains("4711"));
+        assert!(has_encrypted_secret(&p));
+        assert_eq!(redact_secrets(&p)["value"], REDACTED);
+        b.decrypt_fields(&mut p, &ctx)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p["value"], "4711");
+        assert!(
+            reject_ciphertext_input(&json!({"challenge_id": "c1", "value": "enc:v2:AAAA"}))
+                .is_err()
+        );
+        // Non-secret SPV entry keeps its nested `value`.
+        let spv = json!({"values": [{"name": "A.Name", "value": "visible"}]});
+        assert_eq!(redact_secrets(&spv), spv);
+    }
+
+    #[test]
+    fn named_secret_rule_is_the_leaf_suffix_any_case() {
+        for name in [
+            "Device.WiFi.AccessPoint.1.Security.KeyPassphrase",
+            "Device.WiFi.AccessPoint.1.Security.PreSharedKey",
+            "InternetGatewayDevice.LANDevice.1.WLANConfiguration.1.WEPKey.1.WEPKey",
+            "Device.Users.User.1.Password",
+            "Device.PPP.Interface.1.password",
+            "Device.X_Vendor.RadiusSECRET",
+            "Passphrase",
+        ] {
+            assert!(is_secret_name(name), "{name}");
+        }
+        for name in [
+            "Device.Users.User.1.PasswordRequired",
+            "Device.WiFi.SSID.1.SSID",
+            "Device.Password.1.Enable",
+            "Device.Users.User.1.Password.",
+            "",
+            "Device.X.Pass",
+        ] {
+            assert!(!is_secret_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn named_secret_marking_sets_and_overrides_the_flag() {
+        let mut p = json!({
+            "password": "top",
+            "params": [{"name": "Device.X.Password", "value": "in-params"}],
+            "values": [
+                {"name": "Device.WiFi.AccessPoint.1.Security.KeyPassphrase", "value": "k1"},
+                {"name": "Device.Users.User.1.Password", "value": "k2", "secret": false},
+                {"name": "Device.PPP.Interface.1.Password", "value": "k3", "secret": true},
+                {"name": "Device.WiFi.SSID.1.SSID", "value": "visible"},
+                {"name": "Device.X.Secret", "value": 7},
+                {"name": 5, "value": "no-name"},
+                "not-an-object"
+            ]
+        });
+        // Already `true` -> not counted.
+        assert_eq!(mark_named_secrets(&mut p), 2);
+        let values = &p["values"];
+        assert_eq!(values[0]["secret"], true);
+        assert_eq!(values[1]["secret"], true);
+        assert_eq!(values[2]["secret"], true);
+        assert!(values[3].get("secret").is_none());
+        assert!(values[4].get("secret").is_none());
+        assert!(values[5].get("secret").is_none());
+        assert!(p["params"][0].get("secret").is_none());
+        assert_eq!(p["password"], "top");
+        assert_eq!(redact_secrets(&p)["values"][0]["value"], REDACTED);
+        assert_eq!(redact_secrets(&p)["values"][3]["value"], "visible");
+        // Second run: nothing left to change.
+        assert_eq!(mark_named_secrets(&mut p), 0);
+        // No `values` -> nothing.
+        assert_eq!(mark_named_secrets(&mut json!({"values": "x"})), 0);
+        assert_eq!(mark_named_secrets(&mut json!(null)), 0);
+    }
+
+    #[test]
+    fn named_secret_marking_reaches_preset_run_payloads() {
+        let spv = |value: &str| {
+            json!({"kind": "set_parameter_values", "payload": {"values": [
+                {"name": "Device.WiFi.AccessPoint.1.Security.KeyPassphrase", "value": value},
+                {"name": "Device.WiFi.SSID.1.SSID", "value": "Home"}
+            ]}})
+        };
+        let mut d = json!({"name": "wifi", "run": [spv("a"), {"kind": "reboot"}, spv("b")]});
+        assert!(!preset_has_new_secret(&d));
+        assert_eq!(mark_named_preset_secrets(&mut d), 2);
+        assert_eq!(d["run"][0]["payload"]["values"][0]["secret"], true);
+        assert_eq!(d["run"][2]["payload"]["values"][0]["secret"], true);
+        assert!(d["run"][0]["payload"]["values"][1].get("secret").is_none());
+        assert!(preset_has_new_secret(&d));
+        assert_eq!(mark_named_preset_secrets(&mut json!({"name": "x"})), 0);
     }
 }

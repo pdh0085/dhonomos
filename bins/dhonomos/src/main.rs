@@ -167,6 +167,16 @@ struct Cli {
     #[arg(long, default_value_t = 60, env = "DHONOMOS_SESSION_TIMEOUT")]
     session_timeout: u64,
 
+    /// Active device without contact longer than this many minutes -> shown as overdue
+    /// (UI, overview). 1500 = 25 h; set to about 2 x the Inform interval plus a margin.
+    #[arg(
+        long,
+        default_value_t = 1500,
+        env = "DHONOMOS_DEVICE_OVERDUE_MINUTES",
+        value_parser = clap::value_parser!(i64).range(1..)
+    )]
+    device_overdue_minutes: i64,
+
     /// API listen address.
     #[arg(long, default_value = "127.0.0.1:8080", env = "DHONOMOS_API_LISTEN")]
     api_listen: SocketAddr,
@@ -354,7 +364,7 @@ struct Cli {
     usp_stomp_max_connections_per_ip: usize,
 
     /// Address of the embedded MQTT broker (ADR-093): Agents use MQTT 5.0
-    /// (1883; 8883 with --usp-mqtt-broker-tls). Independent of --usp-mqtt-host
+    /// or 3.1.1 (1883; 8883 with --usp-mqtt-broker-tls). Independent of --usp-mqtt-host
     /// (client of an external broker). Set: USP Controller on.
     #[arg(long, env = "DHONOMOS_USP_MQTT_BROKER_LISTEN")]
     usp_mqtt_broker_listen: Option<SocketAddr>,
@@ -484,6 +494,15 @@ struct Cli {
     #[arg(long, default_value_t = 1883, env = "DHONOMOS_USP_MQTT_PORT")]
     usp_mqtt_port: u16,
 
+    /// MQTT version of the connection to the external broker (--usp-mqtt-host): 5 or 3.1.1.
+    /// With 3.1.1 the reply-to topic travels in the topic name (TR-369).
+    #[arg(
+        long,
+        default_value_t = dhonomos_usp_mtp::MqttVersion::V5,
+        env = "DHONOMOS_USP_MQTT_VERSION"
+    )]
+    usp_mqtt_version: dhonomos_usp_mtp::MqttVersion,
+
     /// MQTT username for the Controller.
     #[arg(long, env = "DHONOMOS_USP_MQTT_USERNAME")]
     usp_mqtt_username: Option<String>,
@@ -545,6 +564,19 @@ struct Cli {
     /// Password of --usp-dynsec-username.
     #[arg(long, env = "DHONOMOS_USP_DYNSEC_PASSWORD", hide_env_values = true)]
     usp_dynsec_password: Option<String>,
+
+    /// EMQX asks Dhonomos over HTTP (US-17): shared secret EMQX sends in the
+    /// X-Dhonomos-Broker-Secret header to /api/v1/mqtt/emqx/authn and /authz, 32 characters
+    /// or more. Agent accounts are only stored (issued with /mqtt-credentials). Needs
+    /// --secrets-key; not with --usp-dynsec.
+    #[arg(
+        long,
+        env = "DHONOMOS_USP_EMQX_AUTH_SECRET",
+        hide_env_values = true,
+        requires = "secrets_key",
+        conflicts_with = "usp_dynsec"
+    )]
+    usp_emqx_auth_secret: Option<String>,
 
     /// Agents subscribe to `<prefix><EndpointID>`.
     #[arg(
@@ -758,6 +790,16 @@ struct Cli {
     #[arg(long, default_value_t = 2, env = "DHONOMOS_METRICS_RAW_DAYS")]
     metrics_raw_days: i64,
 
+    /// Days login records (auth.login: who logged in, when, from where) stay in the audit log;
+    /// 0 = forever. With --audit-webhook-url, records are deleted only after the webhook received them.
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "DHONOMOS_AUDIT_LOGIN_RETENTION_DAYS",
+        value_parser = clap::value_parser!(i64).range(0..)
+    )]
+    audit_login_retention_days: i64,
+
     /// Create the operator account `admin` with this password at start if missing (NB-04).
     /// Once accounts exist, API and UI need a login, an API key or the token.
     #[arg(long, env = "DHONOMOS_ADMIN_PASSWORD", hide_env_values = true)]
@@ -816,6 +858,21 @@ struct Cli {
     /// Not given: --require-totp-roles alone decides.
     #[arg(long, env = "DHONOMOS_REQUIRE_ADMIN_TOTP", action = clap::ArgAction::Set)]
     require_admin_totp: Option<bool>,
+
+    /// Four-eyes for jobs that change devices (all kinds but get_parameter_values,
+    /// get_parameter_names, get_queued_transfers): such a job is saved as a draft, and someone
+    /// other than its creator must start it and approve its next stages. (ADR-116)
+    #[arg(long, env = "DHONOMOS_JOB_FOUR_EYES")]
+    job_four_eyes: bool,
+
+    /// Viewers see device, event and parameter IP addresses with the host part masked
+    /// (IPv4 last number, IPv6 after the first 64 bits). Operators and admins see them in full.
+    #[arg(long, env = "DHONOMOS_VIEWER_MASK_ADDRESSES", default_value_t = true, action = clap::ArgAction::Set)]
+    viewer_mask_addresses: bool,
+
+    /// Device attribute keys whose values viewers do not see (e.g. customer_name,phone).
+    #[arg(long, env = "DHONOMOS_VIEWER_MASKED_ATTRIBUTES", value_delimiter = ',')]
+    viewer_masked_attributes: Vec<String>,
 
     /// Name of this installation in authenticator apps (account shows as `<issuer>:<username>`).
     #[arg(long, default_value = "Dhonomos", env = "DHONOMOS_TOTP_ISSUER")]
@@ -978,6 +1035,42 @@ fn check_files_secret(secret: &str) -> anyhow::Result<()> {
         !is_placeholder(secret),
         "--files-secret is a placeholder from a sample file: generate a real one with \
          `openssl rand -base64 32`"
+    );
+    Ok(())
+}
+
+/// `--usp-emqx-auth-secret`: long enough, not a sample value (it alone guards the broker
+/// login answers).
+fn check_broker_secret(secret: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        secret.len() >= MIN_FILES_SECRET_BYTES,
+        "--usp-emqx-auth-secret needs at least {MIN_FILES_SECRET_BYTES} bytes: generate one \
+         with `openssl rand -base64 32`"
+    );
+    anyhow::ensure!(
+        !is_placeholder(secret),
+        "--usp-emqx-auth-secret is a placeholder from a sample file: generate a real one with \
+         `openssl rand -base64 32`"
+    );
+    Ok(())
+}
+
+/// EMQX mode: Dhonomos alone judges the Controller's broker login -> with an external broker
+/// both user + password must be set, password not blank (else: blank password = anyone in
+/// as the Controller; user without password = Controller locked out, silently).
+fn check_emqx_controller_login(
+    host: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> anyhow::Result<()> {
+    if host.is_none() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        username.is_some_and(|u| !u.trim().is_empty())
+            && password.is_some_and(|p| !p.trim().is_empty()),
+        "--usp-emqx-auth-secret with --usp-mqtt-host needs --usp-mqtt-username and a non-empty \
+         --usp-mqtt-password: EMQX asks Dhonomos for the Controller's own login too"
     );
     Ok(())
 }
@@ -1261,6 +1354,24 @@ async fn main() -> anyhow::Result<()> {
             }
             Some(broker)
         }
+        // EMQX asks us (HTTP auth) -> accounts only stored, nothing pushed to the broker.
+        (Some(secrets), false) if cli.usp_emqx_auth_secret.is_some() => {
+            check_broker_secret(cli.usp_emqx_auth_secret.as_deref().unwrap_or_default())?;
+            check_emqx_controller_login(
+                cli.usp_mqtt_host.as_deref(),
+                cli.usp_mqtt_username.as_deref(),
+                cli.usp_mqtt_password.as_deref(),
+            )?;
+            tracing::info!("broker accounts answered over HTTP (EMQX)");
+            Some(dhonomos_core::BrokerAccess::external(
+                secrets.clone(),
+                cli.usp_topic.clone(),
+                cli.usp_agent_topic_prefix.clone(),
+                cli.usp_mqtt_username
+                    .clone()
+                    .zip(cli.usp_mqtt_password.clone()),
+            ))
+        }
         _ => None,
     };
 
@@ -1299,7 +1410,8 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(broker = ?cli.usp_mqtt_host.as_ref().map(|h| format!("{h}:{}", cli.usp_mqtt_port)),
             websocket = ?cli.usp_ws_listen, stomp = ?cli.usp_stomp_listen,
             mqtt_broker = ?cli.usp_mqtt_broker_listen, endpoint_id = %cli.usp_endpoint_id,
-            topic = %cli.usp_topic, "USP Controller enabled");
+            topic = %cli.usp_topic, mqtt_version = %cli.usp_mqtt_version,
+            "USP Controller enabled");
         dhonomos_core::UspService::start(
             device_store.clone(),
             dhonomos_core::UspConfig {
@@ -1312,6 +1424,7 @@ async fn main() -> anyhow::Result<()> {
                     keep_alive: Duration::from_secs(30),
                     tls: mqtt_tls.clone(),
                 }),
+                mqtt_version: cli.usp_mqtt_version,
                 // Also for Agents that run a WebSocket server.
                 websocket: cli.usp_ws_listen.is_some() || cli.usp_ws_clients,
                 onboarding: onboarding.clone(),
@@ -1371,13 +1484,16 @@ async fn main() -> anyhow::Result<()> {
                     tracing::error!(error = %e, "STUN server stopped");
                 }
             });
+            // Local address per binding -> UDP CR source (hairpin / multi-homed host).
+            let sources = dhonomos_core::nat::BindingSources::default();
             tokio::spawn(dhonomos_core::nat::record_bindings(
                 store.clone(),
                 DEFAULT_TENANT,
                 rx,
+                sources.clone(),
             ));
             tracing::info!(%addr, "STUN server listening (UDP connection requests enabled)");
-            Some(socket)
+            Some((socket, sources))
         }
         None => None,
     };
@@ -1405,7 +1521,7 @@ async fn main() -> anyhow::Result<()> {
             None => w,
         };
         let w = match &stun_socket {
-            Some(s) => w.with_udp(s.clone()),
+            Some((s, sources)) => w.with_udp(s.clone(), sources.clone()),
             None => w,
         };
         let w = match &xmpp {
@@ -1538,6 +1654,7 @@ async fn main() -> anyhow::Result<()> {
             rt.tasks_retention_days,
             rt.alarms_retention_days,
         )),
+        login_retention: dhonomos_core::Shared::new(rt.audit_login_retention_days),
         metrics: metrics_ingest.clone(),
         files: files.clone(),
         usp: usp.clone(),
@@ -1634,6 +1751,9 @@ async fn main() -> anyhow::Result<()> {
     {
         let store = store.clone();
         let retention = live.retention.clone();
+        let login_retention = live.login_retention.clone();
+        // Audit webhook on -> login records go only once shipped (sink key = URL).
+        let audit_sink = cli.audit_webhook_url.clone();
         tasks.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(300));
             let mut n: u64 = 0;
@@ -1663,10 +1783,61 @@ async fn main() -> anyhow::Result<()> {
                         Ok(_) => {}
                         Err(e) => tracing::warn!(error = %e, "retention failed"),
                     }
+                    if let Some(before) = login_retention_cutoff(
+                        *login_retention.get(),
+                        time::OffsetDateTime::now_utc(),
+                    ) {
+                        let purged = async {
+                            // Position error -> no purge this pass (never past the SIEM).
+                            let up_to = match &audit_sink {
+                                Some(url) => {
+                                    Some(store.audit_export_position(DEFAULT_TENANT, url).await?)
+                                }
+                                None => None,
+                            };
+                            store.purge_login_audit(before, up_to).await
+                        }
+                        .await;
+                        match purged {
+                            Ok(0) => {}
+                            Ok(n) => tracing::info!(records = n, "login records purged"),
+                            Err(e) => tracing::warn!(error = %e, "login record retention failed"),
+                        }
+                    }
                 }
             }
         });
     }
+    // One Controller certificate for wss, STOMP and MQTT broker TLS -> AddMyCertificate
+    // sends the cert every listener presents (design 18 sec. 3 item 2).
+    // Built only for a listener that runs with TLS -> no new startup failure.
+    let usp_tls_resolver = match &usp {
+        Some(u)
+            if (cli.usp_ws_tls
+                && cli.usp_ws_listen.is_some()
+                && matches!(cli.role, Role::Acs | Role::All)
+                && u.ws_mtp().is_some())
+                || (cli.usp_stomp_tls
+                    && cli.usp_stomp_listen.is_some()
+                    && u.stomp_mtp().is_some())
+                || (cli.usp_mqtt_broker_tls
+                    && cli.usp_mqtt_broker_listen.is_some()
+                    && u.mqtt_broker_mtp().is_some()) =>
+        {
+            let resolver = usp_cert_resolver(&cli, ca.as_ref())?;
+            let leaf = std::sync::Arc::clone(&resolver);
+            u.set_controller_certificate(std::sync::Arc::new(move || leaf.leaf_pem()));
+            Some(resolver)
+        }
+        _ => None,
+    };
+    // Acceptor per listener, shared certificate.
+    let usp_tls = || -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+        let resolver = usp_tls_resolver
+            .clone()
+            .context("USP TLS certificate not loaded")?;
+        ws_tls(&cli, ca.as_ref(), resolver)
+    };
     if matches!(cli.role, Role::Acs | Role::All) {
         let mut backend = CwmpBackend::new(device_store.clone(), DEFAULT_TENANT, credentials)
             .with_files(files.signer.clone())
@@ -1834,7 +2005,7 @@ async fn main() -> anyhow::Result<()> {
             let ws_listener = dhonomos_cwmp_server::bind(addr)
                 .with_context(|| format!("binding USP WebSocket {addr}"))?;
             if cli.usp_ws_tls {
-                let acceptor = ws_tls(&cli, ca.as_ref(), "usp_wss")?;
+                let acceptor = usp_tls()?;
                 tracing::info!(addr = %addr, client_cert = ?cli.usp_ws_client_cert, "USP WebSocket MTP listening on /usp (TLS)");
                 tasks.spawn(async move {
                     ws.serve_tls(ws_listener, acceptor, shutdown())
@@ -1873,7 +2044,7 @@ async fn main() -> anyhow::Result<()> {
         let listener = dhonomos_cwmp_server::bind(addr)
             .with_context(|| format!("binding USP STOMP {addr}"))?;
         let tls = if cli.usp_stomp_tls {
-            Some(ws_tls(&cli, ca.as_ref(), "usp_stomp")?)
+            Some(usp_tls()?)
         } else {
             None
         };
@@ -1911,7 +2082,7 @@ async fn main() -> anyhow::Result<()> {
         let listener = dhonomos_cwmp_server::bind(addr)
             .with_context(|| format!("binding USP MQTT broker {addr}"))?;
         let tls = if cli.usp_mqtt_broker_tls {
-            Some(ws_tls(&cli, ca.as_ref(), "usp_mqtt_broker")?)
+            Some(usp_tls()?)
         } else {
             None
         };
@@ -1972,6 +2143,9 @@ async fn main() -> anyhow::Result<()> {
         let api_live = ApiLive {
             session_hours: rt.session_hours.into(),
             session_idle_minutes: rt.session_idle_minutes.into(),
+            device_overdue_minutes: rt.device_overdue_minutes.into(),
+            viewer_mask_addresses: rt.viewer_mask_addresses.into(),
+            viewer_masked_attributes: rt.viewer_masked_attributes.clone().into(),
             rate_limit: rt.api_rate_limit.into(),
             wireguard: dhonomos_api::WireguardConfig::new(
                 rt.wg_address_pool,
@@ -1992,6 +2166,7 @@ async fn main() -> anyhow::Result<()> {
                 files: Some(files.clone()),
                 secrets: secrets.clone(),
                 broker: broker.clone(),
+                emqx_auth_secret: cli.usp_emqx_auth_secret.clone(),
                 ca: ca.clone(),
                 presets: presets.clone(),
                 presets_in_db: cli.presets.is_none(),
@@ -2000,6 +2175,9 @@ async fn main() -> anyhow::Result<()> {
                 secure_cookies: cli.secure_cookies,
                 session_hours: api_live.session_hours.clone(),
                 session_idle_minutes: api_live.session_idle_minutes.clone(),
+                device_overdue_minutes: api_live.device_overdue_minutes.clone(),
+                viewer_mask_addresses: api_live.viewer_mask_addresses.clone(),
+                viewer_masked_attributes: api_live.viewer_masked_attributes.clone(),
                 trusted_proxies: cli.trusted_proxies.clone(),
                 public_url: cli.public_url.clone(),
                 rate_limit: api_live.rate_limit.clone(),
@@ -2009,6 +2187,7 @@ async fn main() -> anyhow::Result<()> {
                 wireguard: api_live.wireguard.clone(),
                 shutdown: Some(stop_rx),
                 server_settings: server_settings.clone(),
+                job_four_eyes: cli.job_four_eyes,
                 settings_hooks: dhonomos_api::SettingsHooks {
                     validate: std::sync::Arc::new(|values| {
                         settings::validate(values, settings::effective)
@@ -2112,6 +2291,12 @@ fn retention_cutoffs(
     (before(events), before(tasks), before(alarms))
 }
 
+/// Login record cutoff at `now`: `auth.login` records before it go.
+/// 0 days = keep forever -> `None` (no purge run at all).
+fn login_retention_cutoff(days: i64, now: time::OffsetDateTime) -> Option<time::OffsetDateTime> {
+    (days > 0).then(|| now - time::Duration::days(days))
+}
+
 /// XMPP idle timeout: `--xmpp-idle-timeout`, else 3 keep-alives + 30 s.
 fn xmpp_idle_timeout(idle: Option<u64>, keepalive: u32) -> Duration {
     Duration::from_secs(idle.unwrap_or(3 * u64::from(keepalive) + 30))
@@ -2121,6 +2306,9 @@ fn xmpp_idle_timeout(idle: Option<u64>, keepalive: u32) -> Duration {
 struct ApiLive {
     session_hours: dhonomos_core::Shared<i64>,
     session_idle_minutes: dhonomos_core::Shared<i64>,
+    device_overdue_minutes: dhonomos_core::Shared<i64>,
+    viewer_mask_addresses: dhonomos_core::Shared<bool>,
+    viewer_masked_attributes: dhonomos_core::Shared<Vec<String>>,
     rate_limit: dhonomos_core::Shared<u32>,
     wireguard: dhonomos_core::Shared<dhonomos_api::WireguardConfig>,
 }
@@ -2130,6 +2318,8 @@ struct ApiLive {
 struct Live {
     /// Days kept: events, finished tasks, cleared alarms. Read by housekeeping.
     retention: dhonomos_core::Shared<(i64, i64, i64)>,
+    /// Days `auth.login` audit records kept (0 = forever). Read by housekeeping.
+    login_retention: dhonomos_core::Shared<i64>,
     metrics: dhonomos_core::MetricsIngest,
     files: FilesConfig,
     usp: Option<dhonomos_core::UspService>,
@@ -2154,6 +2344,7 @@ impl Live {
             rt.tasks_retention_days,
             rt.alarms_retention_days,
         ));
+        self.login_retention.replace(rt.audit_login_retention_days);
         self.metrics
             .set_retention(rt.metrics_retention_days, rt.metrics_raw_days);
         if let Some(urls) = &self.webhook_urls {
@@ -2170,6 +2361,11 @@ impl Live {
         if let Some(api) = &self.api {
             api.session_hours.replace(rt.session_hours);
             api.session_idle_minutes.replace(rt.session_idle_minutes);
+            api.device_overdue_minutes
+                .replace(rt.device_overdue_minutes);
+            api.viewer_mask_addresses.replace(rt.viewer_mask_addresses);
+            api.viewer_masked_attributes
+                .replace(rt.viewer_masked_attributes.clone());
             api.rate_limit.replace(rt.api_rate_limit);
             match dhonomos_api::WireguardConfig::new(
                 rt.wg_address_pool,
@@ -2627,20 +2823,20 @@ fn ws_takes_anonymous_agents(
     Ok(true)
 }
 
-/// TLS for the USP WebSocket MTP (also STOMP, MQTT broker): files or USP CA certificate.
-/// `listener` labels reload metrics and log.
+/// Controller certificate of all USP TLS listeners (wss, STOMP, MQTT broker):
+/// files or USP CA certificate. Reload metrics + log labelled `usp`.
 /// Files -> follow renewed files. CA-issued -> issued again (new key) shortly before
 /// expiry; never stored -> new one at each start.
-fn ws_tls(
+fn usp_cert_resolver(
     cli: &Cli,
     ca: Option<&std::sync::Arc<dhonomos_pki::Ca>>,
-    listener: &'static str,
-) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+) -> anyhow::Result<std::sync::Arc<dhonomos_pki::tls::CertResolver>> {
     use dhonomos_pki::tls::{CertResolver, DEFAULT_RELOAD_INTERVAL, RenewPolicy};
-    let resolver = match (&cli.usp_ws_tls_cert, &cli.usp_ws_tls_key, ca) {
+    const LISTENER: &str = "usp";
+    Ok(match (&cli.usp_ws_tls_cert, &cli.usp_ws_tls_key, ca) {
         (Some(c), Some(k), _) => {
             let resolver = CertResolver::from_files(c, k).context("loading the wss certificate")?;
-            resolver.watch(listener, DEFAULT_RELOAD_INTERVAL);
+            resolver.watch(LISTENER, DEFAULT_RELOAD_INTERVAL);
             resolver
         }
         (_, _, Some(ca)) => {
@@ -2661,13 +2857,22 @@ fn ws_tls(
             let (chain, key) = ca.issue_chain(&profile)?;
             let resolver = CertResolver::from_pem(&chain, &key)?;
             let ca = std::sync::Arc::clone(ca);
-            resolver.renew(listener, RenewPolicy::default(), move || {
+            resolver.renew(LISTENER, RenewPolicy::default(), move || {
                 ca.issue_chain(&profile)
             });
             resolver
         }
         _ => anyhow::bail!("--usp-ws-tls needs --usp-ws-tls-cert/--usp-ws-tls-key or --usp-ca-dir"),
-    };
+    })
+}
+
+/// TLS acceptor of one USP listener (wss, STOMP, MQTT broker) on the shared
+/// [`usp_cert_resolver`] + client CA rules.
+fn ws_tls(
+    cli: &Cli,
+    ca: Option<&std::sync::Arc<dhonomos_pki::Ca>>,
+    resolver: std::sync::Arc<dhonomos_pki::tls::CertResolver>,
+) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
     // USP CA and/or extra CAs (e.g. vendor factory).
     let extra = cli
         .usp_ws_client_ca
@@ -2973,7 +3178,17 @@ mod tests {
         ] {
             let err = check_files_secret(sample).unwrap_err().to_string();
             assert!(err.contains("placeholder"), "{sample:?}: {err}");
+            let err = check_broker_secret(sample).unwrap_err().to_string();
+            assert!(err.contains("placeholder"), "{sample:?}: {err}");
         }
+        assert!(check_broker_secret("short").is_err());
+        let host = Some("broker.example");
+        assert!(check_emqx_controller_login(None, None, None).is_ok());
+        assert!(check_emqx_controller_login(host, Some("ctrl"), Some("pw-xyz")).is_ok());
+        assert!(check_emqx_controller_login(host, Some("ctrl"), Some("  ")).is_err());
+        assert!(check_emqx_controller_login(host, Some("ctrl"), None).is_err());
+        assert!(check_emqx_controller_login(host, None, Some("pw-xyz")).is_err());
+        assert!(check_broker_secret("q8Jx3vT0mR5nW2kL7pZ9cY4bH6dF1gS0").is_ok());
         // 31 bytes short, 32 OK (bytes, not chars).
         assert!(check_files_secret(&"a".repeat(31)).is_err());
         assert!(check_files_secret(&"a".repeat(32)).is_ok());
@@ -3056,6 +3271,16 @@ mod tests {
         assert_eq!(events, now - time::Duration::days(7));
         assert_eq!(tasks, now - time::Duration::days(1));
         assert_eq!(alarms, time::OffsetDateTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn login_retention_zero_skips_the_purge() {
+        let now = time::OffsetDateTime::now_utc();
+        assert_eq!(login_retention_cutoff(0, now), None, "0 keeps them forever");
+        assert_eq!(
+            login_retention_cutoff(180, now),
+            Some(now - time::Duration::days(180))
+        );
     }
 
     /// Bad alarm e-mail settings: off + warning without `--alarms`, refused with it.
@@ -3184,6 +3409,7 @@ mod tests {
         );
         let live = Live {
             retention: dhonomos_core::Shared::new((30, 90, 90)),
+            login_retention: dhonomos_core::Shared::new(0),
             metrics: dhonomos_core::MetricsIngest::new(store.clone(), 30, 2),
             files: files.clone(),
             usp: None,
@@ -3197,6 +3423,9 @@ mod tests {
             api: Some(ApiLive {
                 session_hours: 12.into(),
                 session_idle_minutes: 60.into(),
+                device_overdue_minutes: 1500.into(),
+                viewer_mask_addresses: true.into(),
+                viewer_masked_attributes: dhonomos_core::Shared::default(),
                 rate_limit: 50.into(),
                 wireguard: dhonomos_core::Shared::default(),
             }),
@@ -3205,6 +3434,7 @@ mod tests {
         assert!(engine.email().get().is_none());
         let rt = effective(&[
             ("events_retention_days", json!("7")),
+            ("audit_login_retention_days", json!("365")),
             ("metrics_retention_days", json!("10")),
             ("metrics_raw_days", json!("20")),
             ("webhook_url", json!(["https://a.example/x"])),
@@ -3218,6 +3448,12 @@ mod tests {
             ("cpe_max_params_per_message", json!("100")),
             ("cpe_max_params_per_device", json!("1000")),
             ("session_timeout", json!("15")),
+            ("device_overdue_minutes", json!("90")),
+            ("viewer_mask_addresses", json!("false")),
+            (
+                "viewer_masked_attributes",
+                json!(["customer_name", "phone"]),
+            ),
             ("files_max_bytes", json!("2048")),
             ("files_total_mbps", json!("8")),
             ("files_download_mbps", json!("1")),
@@ -3228,6 +3464,7 @@ mod tests {
         ]);
         live.apply(&rt);
         assert_eq!(live.retention.get().0, 7);
+        assert_eq!(*live.login_retention.get(), 365);
         assert_eq!(live.metrics.retention(), (10, 10), "raw days clamped");
         assert_eq!(*engine.webhook_urls().get(), ["https://a.example/x"]);
         let email = engine.email().get();
@@ -3243,9 +3480,15 @@ mod tests {
             (
                 *api.session_hours.get(),
                 *api.session_idle_minutes.get(),
-                *api.rate_limit.get()
+                *api.rate_limit.get(),
+                *api.device_overdue_minutes.get()
             ),
-            (4, 5, 3)
+            (4, 5, 3, 90)
+        );
+        assert!(!*api.viewer_mask_addresses.get());
+        assert_eq!(
+            *api.viewer_masked_attributes.get(),
+            ["customer_name", "phone"]
         );
         assert_eq!(
             api.wireguard.get().address_pool.to_string(),

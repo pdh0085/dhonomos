@@ -26,7 +26,9 @@
 //! refused to connections without one, whatever the account.
 //! Revoked certificate ([`MqttBrokerMtp::set_revoked`]) -> refused + its connections closed.
 //!
-//! MQTT 3.1.1 (phase 2): refused today. [`negotiate`] = where its CONNECT would be told apart.
+//! MQTT 3.1.1 (level 4, design 16): converted at the edge ([`crate::mqtt_v4`]) -> same session
+//! logic. Reply-to in the Topic Name; no CONNACK properties, no DISCONNECT from the server (just
+//! close). MQTT 3.1 (level 3) refused.
 //!
 //! Limits per connection (docs/design/11-mqtt-broker.md, section 9): connections (total + per
 //! source address), size of a non-PUBLISH packet, topic filters + property size of a packet,
@@ -109,7 +111,7 @@ pub const DEFAULT_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 const LINGER: Duration = Duration::from_millis(500);
 
 /// Max subscriptions per connection + max filters per SUBSCRIBE or UNSUBSCRIBE.
-const MAX_SUBSCRIPTIONS: usize = 16;
+pub(crate) const MAX_SUBSCRIPTIONS: usize = 16;
 
 /// Records up to this size decoded for the Agent's topic after the first one
 /// (MQTTConnectRecord is tiny). Big ones: never decoded here.
@@ -198,7 +200,7 @@ impl std::fmt::Display for PacketError {
 
 impl std::error::Error for PacketError {}
 
-fn malformed(message: impl Into<String>) -> PacketError {
+pub(crate) fn malformed(message: impl Into<String>) -> PacketError {
     PacketError {
         reason: DisconnectReasonCode::MalformedPacket,
         message: message.into(),
@@ -275,14 +277,14 @@ pub fn read_packet_limited(
     }
 }
 
-fn too_large(size: usize, max: u32) -> PacketError {
+pub(crate) fn too_large(size: usize, max: u32) -> PacketError {
     PacketError {
         reason: DisconnectReasonCode::PacketTooLarge,
         message: format!("packet of {size} bytes exceeds the maximum of {max}"),
     }
 }
 
-fn over_limit(message: String) -> PacketError {
+pub(crate) fn over_limit(message: String) -> PacketError {
     PacketError {
         reason: DisconnectReasonCode::QuotaExceeded,
         message,
@@ -291,7 +293,7 @@ fn over_limit(message: String) -> PacketError {
 
 /// Fixed header at the start of `buf` -> (its length, Remaining Length).
 /// `None`: Remaining Length incomplete, or > 4 bytes (packet reader reports that error).
-fn fixed_header(buf: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn fixed_header(buf: &[u8]) -> Option<(usize, usize)> {
     let mut remaining = 0usize;
     for (i, b) in buf.iter().skip(1).take(4).enumerate() {
         remaining |= usize::from(b & 0x7F) << (7 * i);
@@ -369,10 +371,19 @@ fn precheck(first: u8, body: &[u8]) -> Result<(), PacketError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Version {
     V5,
-    /// CONNECT of another protocol level (3.1.1 = 4, 3.1 = 3): phase 2.
+    /// MQTT 3.1.1 (level 4).
+    V4,
+    /// CONNECT of another protocol level (3.1 = 3).
     Other,
     /// Not a CONNECT, or not MQTT.
     NotMqtt,
+}
+
+/// Protocol of an accepted connection. V311 -> every packet through [`crate::mqtt_v4`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proto {
+    V5,
+    V311,
 }
 
 /// Kind of an incoming first packet, from its start, before it is complete.
@@ -399,6 +410,7 @@ fn negotiate(buf: &[u8]) -> Option<Version> {
     let level = *buf.get(at + 2 + len)?;
     Some(match (name, level) {
         (b"MQTT", 5) => Version::V5,
+        (b"MQTT", 4) => Version::V4,
         (b"MQTT", _) | (b"MQIsdp", _) => Version::Other,
         _ => Version::NotMqtt,
     })
@@ -430,6 +442,22 @@ fn keep_alive(client: u16, max: u16) -> KeepAlive {
     };
     KeepAlive {
         server,
+        idle_limit: Duration::from_millis(u64::from(effective) * 1500),
+    }
+}
+
+/// Keep Alive of a 3.1.1 client: no Server Keep Alive to tell it.
+/// Asked 1 to `max` -> as 5.0. Asked 0 or more than `max` -> silence limit 1.5x `max`
+/// (client not told; 0 = no limit -> 1.5x 65535 s).
+fn keep_alive_v311(client: u16, max: u16) -> KeepAlive {
+    let limit = if max == 0 { u16::MAX } else { max };
+    let effective = if client == 0 || client > limit {
+        limit
+    } else {
+        client
+    };
+    KeepAlive {
+        server: None,
         idle_limit: Duration::from_millis(u64::from(effective) * 1500),
     }
 }
@@ -545,6 +573,8 @@ struct Topics {
     assigned: Option<String>,
     /// Agent's Maximum Packet Size.
     max_packet: Option<u32>,
+    /// MQTT 3.1.1 connection -> Records go to `<reply topic>/reply-to=...`.
+    v311: bool,
 }
 
 impl Topics {
@@ -556,7 +586,18 @@ impl Topics {
     /// Record can go to the Agent: reply topic known (or given) + subscribed to it.
     fn ready(&self) -> bool {
         self.reply_topic()
-            .is_some_and(|t| self.subscribed.contains_key(t))
+            .is_some_and(|t| self.granted(t).is_some())
+    }
+
+    /// QoS granted for Records to `topic`.
+    /// 5.0: subscription `topic`. 3.1.1: only `topic/#` -> Topic Name sent is always
+    /// `topic/reply-to=...`, a plain `topic` filter never matches it.
+    fn granted(&self, topic: &str) -> Option<QoS> {
+        if self.v311 {
+            self.subscribed.get(&format!("{topic}/#")).copied()
+        } else {
+            self.subscribed.get(topic).copied()
+        }
     }
 
     /// Learn from an inbound Record: Response Topic = reply topic; else the topic its
@@ -642,6 +683,7 @@ pub struct MqttBrokerMtp {
 /// Per-connection state of its task.
 struct Session {
     id: u64,
+    proto: Proto,
     peer: std::net::IpAddr,
     heard: Arc<Heard>,
     /// Client certificate, if any.
@@ -751,7 +793,7 @@ impl MqttBrokerMtp {
                     "{endpoint_id} has not said where replies go (no Response Topic, MQTTConnectRecord or subscribe-topic)"
                 ))
             })?;
-            let qos = topics.subscribed.get(topic).copied().ok_or_else(|| {
+            let qos = topics.granted(topic).ok_or_else(|| {
                 MtpError::Unavailable(format!("{endpoint_id} has not subscribed to {topic}"))
             })?;
             (
@@ -1157,8 +1199,8 @@ impl MqttBrokerMtp {
         let _tcp = heard.watch_tcp(sock);
         let mut buf = BytesMut::with_capacity(4096);
         let hello = tokio::time::timeout(CONNECT_TIMEOUT, read_connect(&mut rd, &mut buf)).await;
-        let (connect, will, login) = match hello {
-            Ok(Ok(Hello::V5(c))) => *c,
+        let ((connect, will, login), proto) = match hello {
+            Ok(Ok(Hello::Connect(c, proto))) => (*c, proto),
             Ok(Ok(Hello::Refused(bytes, reason))) => {
                 Self::rejected(reason, peer);
                 let _ = write_all(&mut wr, &bytes).await;
@@ -1176,6 +1218,7 @@ impl MqttBrokerMtp {
             clean_start = connect.clean_start,
             username = login.as_ref().map(|l| printable(&l.username)),
             will = will.is_some(),
+            ?proto,
             properties = ?connect.properties,
             certificate = ?cert.as_ref().map(|c| &c.ids),
             %peer,
@@ -1184,18 +1227,29 @@ impl MqttBrokerMtp {
         let (eid, ack, ka) = match self.accept(&connect, login.as_ref(), cert.as_ref(), id, peer) {
             Ok(v) => v,
             Err(ack) => {
-                let _ = write_all(&mut wr, &encode(&Packet::ConnAck(*ack))).await;
+                let _ = write_all(&mut wr, &wire(proto, &Packet::ConnAck(*ack))).await;
                 finish(&mut rd, &mut wr, true).await;
                 return;
             }
         };
+        // 3.1.1: no CONNACK properties -> Agent never told a topic; replies only to its reply-to.
+        let (assigned, ka) = match proto {
+            Proto::V5 => (
+                ack.properties
+                    .as_ref()
+                    .and_then(|p| p.user_properties.first())
+                    .map(|(_, t)| t.clone()),
+                ka,
+            ),
+            Proto::V311 => (
+                None,
+                keep_alive_v311(connect.keep_alive, self.config.max_keep_alive),
+            ),
+        };
         let topics = Arc::new(Mutex::new(Topics {
-            assigned: ack
-                .properties
-                .as_ref()
-                .and_then(|p| p.user_properties.first())
-                .map(|(_, t)| t.clone()),
+            assigned,
             max_packet: connect.properties.as_ref().and_then(|p| p.max_packet_size),
+            v311: proto == Proto::V311,
             ..Topics::default()
         }));
         let receive_max = usize::from(
@@ -1205,7 +1259,7 @@ impl MqttBrokerMtp {
                 .and_then(|p| p.receive_maximum)
                 .unwrap_or(u16::MAX),
         );
-        if write_all(&mut wr, &encode(&Packet::ConnAck(ack)))
+        if write_all(&mut wr, &wire(proto, &Packet::ConnAck(ack)))
             .await
             .is_err()
         {
@@ -1215,6 +1269,7 @@ impl MqttBrokerMtp {
         let close = Arc::new(Close::default());
         let mut s = Session {
             id,
+            proto,
             peer: peer.to_canonical(),
             heard: heard.clone(),
             cert,
@@ -1263,7 +1318,13 @@ impl MqttBrokerMtp {
             // Buffered packets first.
             let mut received = false;
             loop {
-                match read_packet_limited(&mut buf, MAX_PACKET, MAX_CONTROL_PACKET) {
+                let read = match s.proto {
+                    Proto::V5 => read_packet_limited(&mut buf, MAX_PACKET, MAX_CONTROL_PACKET),
+                    Proto::V311 => {
+                        crate::mqtt_v4::read_packet_v4(&mut buf, MAX_PACKET, MAX_CONTROL_PACKET)
+                    }
+                };
+                match read {
                     Ok(None) => break,
                     Ok(Some(packet)) => {
                         received = true;
@@ -1272,6 +1333,7 @@ impl MqttBrokerMtp {
                         self.announce_replaced(&mut s).await;
                         match next {
                             Next::Continue => {}
+                            Next::Write(bytes) if bytes.is_empty() => {}
                             Next::Write(bytes) => {
                                 if let Err(e) = write_all(&mut wr, &bytes).await {
                                     break 'conn Cause::write(&e);
@@ -1339,7 +1401,14 @@ impl MqttBrokerMtp {
                         publish.pkid = pkid;
                         inflight.insert(pkid);
                     }
-                    if let Err(e) = write_all(&mut wr, &encode(&Packet::Publish(publish))).await {
+                    let pkid = publish.pkid;
+                    let bytes = wire(s.proto, &Packet::Publish(publish));
+                    // 3.1.1 PUBLISH not encodable (Topic Name too long) -> dropped, id freed.
+                    if bytes.is_empty() && s.proto == Proto::V311 {
+                        inflight.remove(&pkid);
+                        continue;
+                    }
+                    if let Err(e) = write_all(&mut wr, &bytes).await {
                         break Cause::write(&e);
                     }
                 }
@@ -1392,7 +1461,11 @@ impl MqttBrokerMtp {
                     server_reference: None,
                 }),
             });
-            let _ = write_all(&mut wr, &encode(&packet)).await;
+            // 3.1.1: no server DISCONNECT -> nothing written, just close.
+            let bytes = wire(s.proto, &packet);
+            if !bytes.is_empty() {
+                let _ = write_all(&mut wr, &bytes).await;
+            }
         }
         finish(&mut rd, &mut wr, lingering).await;
         cause.count("mqtt");
@@ -1408,7 +1481,7 @@ impl MqttBrokerMtp {
     /// Act on one packet after the connection is set up.
     async fn handle(&self, s: &mut Session, packet: Packet, inflight: &mut HashSet<u16>) -> Next {
         match packet {
-            Packet::PingReq(_) => Next::Write(encode(&Packet::PingResp(PingResp))),
+            Packet::PingReq(_) => Next::Write(wire(s.proto, &Packet::PingResp(PingResp))),
             Packet::Disconnect(d) => {
                 debug!(agent = ?s.eid, reason = ?d.reason_code, "the Agent disconnected");
                 Next::End
@@ -1459,8 +1532,10 @@ impl MqttBrokerMtp {
     /// PUBLISH from the Agent = Record for the Controller.
     async fn on_publish(&self, s: &mut Session, p: Publish) -> Next {
         let qos1 = p.qos == QoS::AtLeastOnce;
+        let proto = s.proto;
+        // 3.1.1 PUBACK has no reason code -> refusal = close.
         let refuse = |code: PubAckReason, close: DisconnectReasonCode, why: &'static str| {
-            if qos1 {
+            if qos1 && proto == Proto::V5 {
                 Next::Write(encode(&Packet::PubAck(PubAck {
                     pkid: p.pkid,
                     reason: code,
@@ -1534,7 +1609,20 @@ impl MqttBrokerMtp {
                 debug!(agent = ?s.eid, content_type = ?other, "PUBLISH without Content Type usp.msg")
             }
         }
-        let response_topic = props.and_then(|x| x.response_topic.as_deref());
+        // 3.1.1: reply-to too long for the Topic Name of a reply -> as none.
+        let response_topic = props.and_then(|x| x.response_topic.as_deref()).filter(|r| {
+            proto == Proto::V5 || crate::mqtt_v4::reply_to_fits(r, &self.config.controller_topic)
+        });
+        // 3.1.1 without usable `/reply-to=` = version mismatch (R-MQTT.26a) -> dropped, acked
+        // so the Agent does not resend. Not looked at: no binding, no topic learned.
+        if proto == Proto::V311 && response_topic.is_none() {
+            debug!(agent = ?s.eid, topic, "MQTT 3.1.1 PUBLISH without reply-to dropped");
+            return if qos1 {
+                Next::Write(wire(proto, &Packet::PubAck(PubAck::new(p.pkid, None))))
+            } else {
+                Next::Continue
+            };
+        }
 
         // First Record names the Agent or confirms the connection's EndpointID.
         // Later ones: looked at only until the Agent says where replies go.
@@ -1600,7 +1688,7 @@ impl MqttBrokerMtp {
             return Next::Close(DisconnectReasonCode::ServerShuttingDown, "shutting down");
         }
         if qos1 {
-            Next::Write(encode(&Packet::PubAck(PubAck::new(p.pkid, None))))
+            Next::Write(wire(proto, &Packet::PubAck(PubAck::new(p.pkid, None))))
         } else {
             Next::Continue
         }
@@ -1662,6 +1750,8 @@ impl MqttBrokerMtp {
     }
 
     /// SUBSCRIBE: plain topics kept, wildcards + shared subscriptions refused.
+    /// 3.1.1 also: `T/#` with plain `T` (R-MQTT.15: Agent subscribes to a wildcard of its
+    /// own topic -> gets `T/reply-to=...`).
     fn on_subscribe(&self, s: &mut Session, sub: Subscribe) -> Next {
         if sub.pkid == 0 {
             Self::rejected("protocol", s.peer);
@@ -1674,7 +1764,16 @@ impl MqttBrokerMtp {
                 let code = if ids_unsupported {
                     SubscribeReasonCode::SubscriptionIdNotSupported
                 } else {
-                    match classify_filter(&f.path) {
+                    let kind = match classify_filter(&f.path) {
+                        FilterKind::Wildcard
+                            if s.proto == Proto::V311
+                                && f.path.strip_suffix("/#").is_some_and(valid_reply_topic) =>
+                        {
+                            FilterKind::Plain
+                        }
+                        k => k,
+                    };
+                    match kind {
                         FilterKind::Invalid => SubscribeReasonCode::TopicFilterInvalid,
                         FilterKind::Shared => SubscribeReasonCode::SharedSubscriptionsNotSupported,
                         FilterKind::Wildcard => {
@@ -1704,11 +1803,14 @@ impl MqttBrokerMtp {
             }
         }
         debug!(agent = ?s.eid, filters = ?sub.filters.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ?codes, "SUBSCRIBE");
-        Next::Write(encode(&Packet::SubAck(SubAck {
-            pkid: sub.pkid,
-            return_codes: codes,
-            properties: None,
-        })))
+        Next::Write(wire(
+            s.proto,
+            &Packet::SubAck(SubAck {
+                pkid: sub.pkid,
+                return_codes: codes,
+                properties: None,
+            }),
+        ))
     }
 }
 
@@ -1730,11 +1832,14 @@ fn on_unsubscribe(s: &mut Session, unsub: &Unsubscribe) -> Next {
             });
         }
     }
-    Next::Write(encode(&Packet::UnsubAck(UnsubAck {
-        pkid: unsub.pkid,
-        reasons,
-        properties: None,
-    })))
+    Next::Write(wire(
+        s.proto,
+        &Packet::UnsubAck(UnsubAck {
+            pkid: unsub.pkid,
+            reasons,
+            properties: None,
+        }),
+    ))
 }
 
 /// Record sender + for a MQTTConnectRecord the topic its sender subscribed to.
@@ -1858,14 +1963,14 @@ type ConnectPacket = (
 
 /// Kind of the first packet of a connection.
 enum Hello {
-    /// MQTT 5.0 CONNECT.
-    V5(Box<ConnectPacket>),
+    /// CONNECT (3.1.1 one in 5.0 form) + protocol of the connection.
+    Connect(Box<ConnectPacket>, Proto),
     /// Answer with these bytes, then close (counted as rejected for this reason).
     Refused(Bytes, &'static str),
 }
 
-/// Read the CONNECT. Protocol level != 5 -> answered in that version's CONNACK format;
-/// phase 2 (MQTT 3.1.1) takes over there.
+/// Read the CONNECT. Level 5 -> MQTT 5.0, level 4 -> MQTT 3.1.1.
+/// Other levels -> refused in a CONNACK a 3.x client reads.
 async fn read_connect<R: AsyncRead + Unpin>(
     rd: &mut R,
     buf: &mut BytesMut,
@@ -1873,7 +1978,9 @@ async fn read_connect<R: AsyncRead + Unpin>(
     loop {
         match negotiate(buf) {
             Some(Version::V5) => match read_packet(buf, MAX_CONNECT_PACKET) {
-                Ok(Some(Packet::Connect(c, w, l))) => return Ok(Hello::V5(Box::new((c, w, l)))),
+                Ok(Some(Packet::Connect(c, w, l))) => {
+                    return Ok(Hello::Connect(Box::new((c, w, l)), Proto::V5));
+                }
                 Ok(Some(_)) => return Ok(Hello::Refused(Bytes::new(), "malformed")),
                 Err(e) => {
                     let code = if e.reason == DisconnectReasonCode::PacketTooLarge {
@@ -1888,6 +1995,16 @@ async fn read_connect<R: AsyncRead + Unpin>(
                 }
                 Ok(None) => {}
             },
+            // 3.1.1 CONNACK has no code for a bad or big CONNECT -> just close.
+            Some(Version::V4) => {
+                match crate::mqtt_v4::read_packet_v4(buf, MAX_CONNECT_PACKET, MAX_CONNECT_PACKET) {
+                    Ok(Some(Packet::Connect(c, w, l))) => {
+                        return Ok(Hello::Connect(Box::new((c, w, l)), Proto::V311));
+                    }
+                    Ok(Some(_)) | Err(_) => return Ok(Hello::Refused(Bytes::new(), "malformed")),
+                    Ok(None) => {}
+                }
+            }
             Some(Version::Other) => {
                 return Ok(Hello::Refused(
                     Bytes::from_static(&REFUSED_PROTOCOL_VERSION),
@@ -1911,6 +2028,14 @@ async fn read_connect<R: AsyncRead + Unpin>(
 fn partial_budget(base: Duration, buf: &[u8]) -> Duration {
     let declared = fixed_header(buf).map_or(0, |(_, remaining)| remaining);
     base + Duration::from_secs((declared / (64 * 1024)) as u64)
+}
+
+/// Wire form of a packet for a connection of `proto`. Empty: nothing to send.
+fn wire(proto: Proto, packet: &Packet) -> Bytes {
+    match proto {
+        Proto::V5 => encode(packet),
+        Proto::V311 => crate::mqtt_v4::encode(packet),
+    }
 }
 
 /// Wire form of a packet.
@@ -2028,6 +2153,53 @@ mod tests {
         assert_eq!(ka.idle_limit, Duration::from_secs(45));
         // 0 = no limit.
         assert_eq!(keep_alive(65000, 0).server, None);
+    }
+
+    #[test]
+    fn a_3_1_1_keep_alive_of_0_or_over_the_limit_gets_the_limit_untold() {
+        let ka = keep_alive_v311(30, 1200);
+        assert_eq!((ka.server, ka.idle_limit), (None, Duration::from_secs(45)));
+        let ka = keep_alive_v311(0, 1200);
+        assert_eq!(
+            (ka.server, ka.idle_limit),
+            (None, Duration::from_secs(1800))
+        );
+        let ka = keep_alive_v311(u16::MAX, 1200);
+        assert_eq!(
+            (ka.server, ka.idle_limit),
+            (None, Duration::from_secs(1800))
+        );
+        assert_eq!(
+            keep_alive_v311(0, 0).idle_limit,
+            Duration::from_millis(65535 * 1500)
+        );
+    }
+
+    #[test]
+    fn a_reply_topic_is_served_by_its_own_subscription_or_in_3_1_1_its_multi_level_one() {
+        // 5.0: exact filter only.
+        let mut t = Topics {
+            reply: Some("usp/agent/A".into()),
+            ..Topics::default()
+        };
+        t.subscribed
+            .insert("usp/agent/A/#".into(), QoS::AtLeastOnce);
+        assert!(!t.ready());
+        t.subscribed.insert("usp/agent/A".into(), QoS::AtMostOnce);
+        assert_eq!(t.granted("usp/agent/A"), Some(QoS::AtMostOnce));
+        // 3.1.1: Topic Name sent = `usp/agent/A/reply-to=...` -> only `usp/agent/A/#`.
+        let mut t = Topics {
+            reply: Some("usp/agent/A".into()),
+            v311: true,
+            ..Topics::default()
+        };
+        t.subscribed.insert("usp/agent/A".into(), QoS::AtMostOnce);
+        assert!(!t.ready());
+        t.subscribed
+            .insert("usp/agent/A/#".into(), QoS::AtLeastOnce);
+        assert_eq!(t.granted("usp/agent/A"), Some(QoS::AtLeastOnce));
+        assert!(t.ready());
+        assert_eq!(t.granted("usp/agent"), None);
     }
 
     #[test]
@@ -2208,7 +2380,7 @@ mod tests {
             v
         };
         assert_eq!(negotiate(&connect(b"MQTT", 5)), Some(Version::V5));
-        assert_eq!(negotiate(&connect(b"MQTT", 4)), Some(Version::Other));
+        assert_eq!(negotiate(&connect(b"MQTT", 4)), Some(Version::V4));
         assert_eq!(negotiate(&connect(b"MQIsdp", 3)), Some(Version::Other));
         assert_eq!(negotiate(&connect(b"HTTP", 5)), Some(Version::NotMqtt));
         assert_eq!(negotiate(b"GET / HTTP/1.1\r\n"), Some(Version::NotMqtt));

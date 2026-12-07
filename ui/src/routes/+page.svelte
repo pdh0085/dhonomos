@@ -4,6 +4,7 @@
 	import {
 		api,
 		ago,
+		contactBadgeClass,
 		download,
 		type BundleResult,
 		type DeleteResult,
@@ -17,8 +18,9 @@
 	import AttributeImport from '$lib/components/AttributeImport.svelte';
 	import CertificateBundle from '$lib/components/CertificateBundle.svelte';
 	import DeleteDevices from '$lib/components/DeleteDevices.svelte';
-	import { session } from '$lib/session.svelte';
+	import { can, canFleet } from '$lib/roles';
 	import { m } from '$lib/messages';
+	import { formatTimeFull } from '$lib/time';
 
 	const PAGE = 100;
 	let devices = $state<Device[] | null>(null);
@@ -130,16 +132,17 @@
 			(showRetired ? 1 : 0) +
 			(xmppOnly ? 1 : 0)
 	);
+	// Search text or filter in use (retired toggle not counted) -> empty list = no match, not empty DB.
+	const searching = $derived(debounced !== '' || activeFilters - (showRetired ? 1 : 0) > 0);
 	// Filter control classes: desktop always shown, phone stacked full width.
 	const fc = $derived(filtersOpen ? 'w-full md:w-auto' : 'hidden md:block');
 
 	// Operators: add devices before first connect.
 	// Admins: select devices (kept over paging + refresh) -> issue certs or delete.
 	// Certs also for a serial number list or a filter (in dialog).
-	const admin = $derived(session.me?.role === 'admin');
-	const canAdd = $derived(
-		(session.me?.role === 'operator' || session.me?.role === 'admin') && !session.me?.scope
-	);
+	// Scoped callers: no fleet-wide writes (add, attribute import) -> canFleet.
+	const admin = $derived(can('admin'));
+	const canAdd = $derived(canFleet('operator'));
 	let selected = $state<Record<string, Device>>({});
 	let addOpen = $state(false);
 	let bundleOpen = $state(false);
@@ -228,7 +231,7 @@
 				>{m.devices.bundle.action}</button
 			>
 		{/if}
-		{#if !session.me?.scope}<AttributeImport ondone={load} />{/if}
+		{#if canAdd}<AttributeImport ondone={load} />{/if}
 		<button
 			onclick={exportCsv}
 			class="rounded border border-slate-300 px-3 py-1.5 text-sm hover:bg-slate-100"
@@ -395,7 +398,7 @@
 	<p class="text-slate-500">{m.common.loading}</p>
 {:else if devices.length === 0}
 	<p class="text-slate-500">
-		{m.devices.empty}
+		{searching ? m.devices.noMatch : m.devices.empty}
 		{#if hideRetired}{m.devices.retiredHidden}{/if}
 		{#if xmppOnly}{m.devices.xmppOnlyActive}{/if}
 	</p>
@@ -431,15 +434,22 @@
 							>
 							{#if d.xmpp_connected_at}<span
 									class="rounded bg-sky-100 px-1.5 py-0.5 text-xs text-sky-800"
-									title={m.devices.xmppBadgeTitle(new Date(d.xmpp_connected_at).toLocaleString())}
+									title={m.devices.xmppBadgeTitle(formatTimeFull(d.xmpp_connected_at))}
 									>{m.devices.xmppBadge}</span
+								>{/if}
+							{#if d.contact && d.status !== 'retired'}<span
+									class="rounded px-1.5 py-0.5 text-xs {contactBadgeClass[d.contact]}"
+									title={m.contact.title(formatTimeFull(d.last_contact_at, m.common.never))}
+									>{m.contact.states[d.contact]}</span
 								>{/if}
 						</span>
 						<span class="block break-words text-slate-800"
 							>{d.model_name ?? d.product_class ?? m.common.none} ·
 							<span class="font-mono">{d.software_version ?? m.common.none}</span></span
 						>
-						<span class="block text-xs break-words text-slate-500"
+						<span
+							class="block text-xs break-words text-slate-500"
+							title={formatTimeFull(d.last_contact_at, '')}
 							>{ago(d.last_contact_at, m.common.never)} · {d.status}{#if d.last_remote_addr}{' · '}<span
 									class="font-mono break-all">{d.last_remote_addr}</span
 								>{/if}</span
@@ -490,7 +500,7 @@
 								>{d.serial_number ?? d.endpoint_id}</a
 							>{#if d.xmpp_connected_at}<span
 									class="ml-2 rounded bg-sky-100 px-1.5 py-0.5 font-sans text-xs text-sky-800"
-									title={m.devices.xmppBadgeTitle(new Date(d.xmpp_connected_at).toLocaleString())}
+									title={m.devices.xmppBadgeTitle(formatTimeFull(d.xmpp_connected_at))}
 									>{m.devices.xmppBadge}</span
 								>{/if}</td
 						>
@@ -503,8 +513,14 @@
 						<td class={cell}>{d.product_class || m.common.none}</td>
 						<td class={cell}>{d.model_name ?? m.common.none}</td>
 						<td class="{cell} font-mono">{d.software_version ?? m.common.none}</td>
-						<td class={cell} title={d.last_contact_at ?? ''}
-							>{ago(d.last_contact_at, m.common.never)}</td
+						<td class={cell} title={formatTimeFull(d.last_contact_at, '')}
+							>{#if d.contact && d.status !== 'retired'}<span
+									class="mr-2 rounded px-1.5 py-0.5 text-xs whitespace-nowrap {contactBadgeClass[
+										d.contact
+									]}"
+									title={m.contact.title(formatTimeFull(d.last_contact_at, m.common.never))}
+									>{m.contact.states[d.contact]}</span
+								>{/if}{ago(d.last_contact_at, m.common.never)}</td
 						>
 						<td class="{cell} font-mono">{d.last_remote_addr ?? m.common.none}</td>
 						<td class={cell}>{d.status}</td>

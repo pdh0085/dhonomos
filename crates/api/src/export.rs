@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 
+use crate::privacy::mask_attributes;
 use crate::{ApiError, AppState, DeviceQuery, audit, ts};
 
 /// Rows per DB query.
@@ -159,8 +160,10 @@ async fn devices(State(s): State<Arc<AppState>>, Query(q): Query<DeviceQuery>) -
         "last_remote_addr",
         "attributes",
     ]);
+    // Body runs after handler return -> masking taken now (ADR-117).
+    let mask = crate::auth::caller_mask();
     let body = paged(header, None, move |after: Option<Uuid>| {
-        let (s, search) = (s.clone(), search.clone());
+        let (s, search, mask) = (s.clone(), search.clone(), mask.clone());
         async move {
             let rows = s
                 .store
@@ -168,6 +171,13 @@ async fn devices(State(s): State<Arc<AppState>>, Query(q): Query<DeviceQuery>) -
                 .await?;
             let mut out = String::new();
             for d in &rows {
+                // `Some` = masked value for this caller.
+                let remote = mask
+                    .as_ref()
+                    .map(|m| m.remote_addr(d.last_remote_addr.as_deref()));
+                let attributes = mask
+                    .as_ref()
+                    .map(|m| mask_attributes(&d.attributes, &m.attributes));
                 out.push_str(&line(&[
                     d.id.to_string().as_str(),
                     opt(d.serial_number.as_deref()),
@@ -184,8 +194,10 @@ async fn devices(State(s): State<Arc<AppState>>, Query(q): Query<DeviceQuery>) -
                     &ts(d.first_seen_at),
                     &d.last_contact_at.map(ts).unwrap_or_default(),
                     &d.last_boot_at.map(ts).unwrap_or_default(),
-                    opt(d.last_remote_addr.as_deref()),
-                    &d.attributes.to_string(),
+                    opt(remote
+                        .as_ref()
+                        .map_or(d.last_remote_addr.as_deref(), Option::as_deref)),
+                    &attributes.as_ref().unwrap_or(&d.attributes).to_string(),
                 ]));
             }
             let next = (rows.len() as i64 == PAGE).then(|| rows.last().map(|d| d.id));

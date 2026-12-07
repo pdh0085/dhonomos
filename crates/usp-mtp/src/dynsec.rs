@@ -3,6 +3,7 @@
 //! Each Agent -> own broker account (username = EndpointID) + shared role.
 //! Publish only to `<controller topic>/<username>` -> Controller knows the sender of a Record.
 //! Subscribe only to `<prefix><username>`.
+//! MQTT 3.1.1: + one reply-to level under each (`/reply-to=<enc>`, R-MQTT.24).
 //! Commands -> `$CONTROL/dynamic-security/v1` over a separate admin connection.
 
 use std::collections::HashMap;
@@ -264,6 +265,19 @@ impl Dynsec {
                 "subscribePattern",
                 format!("{agent_topic_prefix}%u"),
             ),
+            // MQTT 3.1.1: reply-to = one extra Topic Name level (`/reply-to=<enc>`, `/` ->
+            // `%2F`, R-MQTT.24) -> `+`, not `#`; still only the Agent's own subtree.
+            acl(
+                AGENT_ROLE,
+                "publishClientSend",
+                format!("{controller_topic}/%u/+"),
+            ),
+            // MQTT 3.1.1 Agent subscribes `<own topic>/#` (R-MQTT.15).
+            acl(
+                AGENT_ROLE,
+                "subscribePattern",
+                format!("{agent_topic_prefix}%u/#"),
+            ),
             json!({ "command": "createRole", "rolename": CONTROLLER_ROLE,
                     "textdescription": "USP Controller (managed by Dhonomos)" }),
             acl(
@@ -275,6 +289,13 @@ impl Dynsec {
                 CONTROLLER_ROLE,
                 "subscribePattern",
                 format!("{controller_topic}/+"),
+            ),
+            // MQTT 3.1.1 Controller subscribes `<C>/#`. Publish `<prefix>#` already covers
+            // the reply-to suffix.
+            acl(
+                CONTROLLER_ROLE,
+                "subscribePattern",
+                format!("{controller_topic}/#"),
             ),
             acl(
                 CONTROLLER_ROLE,

@@ -41,6 +41,8 @@ struct Cursor {
     /// Caller's device scope, taken in the handler.
     /// Stream runs after handler return -> outside the request's task-local values.
     scope: Option<Arc<dhonomos_store::DeviceScope>>,
+    /// Caller's viewer masking (ADR-117), taken in the handler like `scope`.
+    mask: Option<Arc<crate::privacy::Mask>>,
     since: OffsetDateTime,
     /// Recently sent -> skip repeats from the overlap.
     sent: HashMap<String, OffsetDateTime>,
@@ -59,8 +61,12 @@ impl Cursor {
             for e in events {
                 let key = format!("e{}", e.id);
                 if self.sent.insert(key, e.occurred_at).is_none() {
+                    let mut detail = e.detail;
+                    if let Some(m) = &self.mask {
+                        m.event_detail(&mut detail);
+                    }
                     let data = json!({ "id": e.id, "device_id": e.device_id, "kind": e.kind,
-                                       "detail": e.detail, "occurred_at": ts(e.occurred_at) });
+                                       "detail": detail, "occurred_at": ts(e.occurred_at) });
                     self.queue.push_back(
                         SseEvent::default()
                             .event("device_event")
@@ -121,6 +127,7 @@ async fn stream_handler(
         state: s,
         device: q.device_id,
         scope: crate::auth::caller_scope()?,
+        mask: crate::auth::caller_mask(),
         // Only changes from now on.
         since: OffsetDateTime::now_utc(),
         sent: HashMap::new(),

@@ -24,7 +24,7 @@ presets:
 - `run:`과 `script:`를 함께 쓰면 둘 다 적용된다.
 - `once: true`는 스크립트와 함께 쓸 수 없다. 스크립트는 선언형이라 매번 실행해도 되므로 `when` 조건으로 범위를 정한다.
 - 스크립트는 기동 시 컴파일한다. 문법 오류가 있으면 `dhonomos`가 오류 위치와 함께 기동을 거부한다.
-- 고친 뒤에는 `kill -HUP`(compose: `docker compose kill -s HUP dhonomos`)으로 재기동 없이 다시 읽는다. 오류가 있으면 기존 프리셋·스크립트가 계속 쓰인다.
+- 고친 뒤에는 `kill -HUP`(compose: 저장소 루트에서 `docker compose --env-file deploy/dhonomos.env -f deploy/docker-compose.yml kill -s HUP dhonomos`)으로 재기동 없이 다시 읽는다. 오류가 있으면 기존 프리셋·스크립트가 계속 쓰인다.
 
 ## 3. API
 `device`의 속성(읽기 전용): `id`, `serial`(USP는 EndpointID), `oui`, `product_class`, `software_version`, `protocol`(`cwmp`/`usp`).

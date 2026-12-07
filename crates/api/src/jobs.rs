@@ -89,7 +89,12 @@ struct CreateJob {
     start: bool,
 }
 
-pub(crate) fn job_json(j: &Job, counts: Option<&dhonomos_store::JobCounts>) -> Value {
+/// `four_eyes_on` = `ApiConfig.job_four_eyes`; with the kind -> `approval_required` (UI hint).
+pub(crate) fn job_json(
+    j: &Job,
+    counts: Option<&dhonomos_store::JobCounts>,
+    four_eyes_on: bool,
+) -> Value {
     let mut v = json!({
         "id": j.id,
         "name": j.name,
@@ -104,6 +109,7 @@ pub(crate) fn job_json(j: &Job, counts: Option<&dhonomos_store::JobCounts>) -> V
         "created_at": ts(j.created_at),
         "started_at": j.started_at.map(ts),
         "finished_at": j.finished_at.map(ts),
+        "approval_required": four_eyes_on && changes_devices(&j.task_kind),
     });
     if let Some(c) = counts {
         let states = [
@@ -128,6 +134,19 @@ pub(crate) fn job_json(j: &Job, counts: Option<&dhonomos_store::JobCounts>) -> V
     v
 }
 
+/// Task kind changes devices -> four-eyes applies. Reads only: the three below.
+fn changes_devices(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "get_parameter_values" | "get_parameter_names" | "get_queued_transfers"
+    )
+}
+
+/// `--job-four-eyes` on and the kind changes devices (ADR-116).
+fn four_eyes(s: &AppState, kind: &str) -> bool {
+    s.config.job_four_eyes && changes_devices(kind)
+}
+
 fn policy_of(j: &Job) -> Policy {
     serde_json::from_value(j.policy.clone()).unwrap_or_default()
 }
@@ -142,6 +161,7 @@ fn policy_of(j: &Job) -> Policy {
     request_body = CreateJob,
     responses(
         (status = 201, description = "The job", body = crate::schemas::Job),
+        (status = 403, description = "Four-eyes is on (`--job-four-eyes`) and the task changes devices: the job cannot start at creation; save it as a draft (nothing is created)"),
         (status = 422, description = "Invalid body, name, policy or task, a target outside the caller's device scope, a secret value starting with `enc:`, a download of a file a device uploaded to a target other than that device, or a password without `--secrets-key`"),
         (status = 500, description = "The password could not be encrypted"),
     ),
@@ -162,6 +182,15 @@ async fn create(
     req.task.validate().map_err(unprocessable)?;
     let target = scoped_target(&req.target)?;
     let (kind, mut payload) = req.task.to_row();
+    // Before any write -> nothing stored on refusal.
+    if req.start && four_eyes(&s, &kind) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "four-eyes is on: save the job as a draft; another person must start it".into(),
+        ));
+    }
+    // Secret by name -> sealed even without the caller's flag (ADR-116).
+    dhonomos_core::secrets::mark_named_secrets(&mut payload);
     dhonomos_core::secrets::reject_ciphertext_input(&payload).map_err(unprocessable)?;
     // File uploaded by a device -> back to that device only: job target must be just it.
     if let Some(file) = crate::download_file(&s, &req.task).await?
@@ -190,6 +219,9 @@ async fn create(
                 )
             })?;
     }
+    // Audit copy: sealed payload, redacted -> no plain secret, no `enc:`.
+    let audit_payload = crate::redact_task(&kind, &payload);
+    let policy = serde_json::to_value(&policy).unwrap_or_default();
     let id = s
         .store
         .create_job_with_id(
@@ -200,7 +232,7 @@ async fn create(
                 target: target.clone(),
                 task_kind: kind.clone(),
                 task_payload: payload,
-                policy: serde_json::to_value(&policy).unwrap_or_default(),
+                policy: policy.clone(),
                 created_by: Some(
                     crate::auth::ACTOR
                         .try_with(Clone::clone)
@@ -214,7 +246,13 @@ async fn create(
         "job.create",
         "job",
         id,
-        json!({ "name": req.name, "kind": kind, "target": target }),
+        json!({
+            "name": req.name,
+            "kind": kind,
+            "target": target,
+            "payload": audit_payload,
+            "policy": policy,
+        }),
     )
     .await;
     if req.start {
@@ -223,7 +261,10 @@ async fn create(
     }
     let j = job_of(&s, id).await?;
     let counts = s.store.job_counts(id, j.total).await?;
-    Ok((StatusCode::CREATED, Json(job_json(&j, Some(&counts)))))
+    Ok((
+        StatusCode::CREATED,
+        Json(job_json(&j, Some(&counts), s.config.job_four_eyes)),
+    ))
 }
 
 /// Target narrowed to the caller's device scope (ADR-074); 422 if nothing can match.
@@ -281,7 +322,7 @@ async fn list(
     let mut items = Vec::with_capacity(jobs.len());
     for j in jobs.iter().filter(|j| visible(scope.as_deref(), j)) {
         let counts = s.store.job_counts(j.id, j.total).await?;
-        items.push(job_json(j, Some(&counts)));
+        items.push(job_json(j, Some(&counts), s.config.job_four_eyes));
     }
     Ok(Json(json!({ "items": items })))
 }
@@ -308,7 +349,13 @@ async fn detail(
     let policy = policy_of(&j);
     let limit = policy.stage_limit(usize::try_from(j.stage).unwrap_or(0), j.total);
     let counts = s.store.job_counts(id, limit).await?;
-    Ok(Json(job_detail_json(&j, &counts, limit, &policy)))
+    Ok(Json(job_detail_json(
+        &j,
+        &counts,
+        limit,
+        &policy,
+        s.config.job_four_eyes,
+    )))
 }
 
 /// Job + counts within the stage that ends at member rank `limit`.
@@ -317,8 +364,9 @@ pub(crate) fn job_detail_json(
     counts: &dhonomos_store::JobCounts,
     limit: i32,
     policy: &Policy,
+    four_eyes_on: bool,
 ) -> Value {
-    let mut v = job_json(j, Some(counts));
+    let mut v = job_json(j, Some(counts), four_eyes_on);
     v["stage_limit"] = json!(limit);
     v["stages"] = json!(policy.stages);
     v
@@ -398,6 +446,7 @@ pub(crate) fn member_json(m: &dhonomos_store::JobMember) -> Value {
     ),
     responses(
         (status = 200, description = "The job after the change", body = crate::schemas::JobDetail),
+        (status = 403, description = "Four-eyes is on (`--job-four-eyes`), the task changes devices and the caller created the job: another person must `start` or `approve` it"),
         (status = 404, description = "Unknown job or action"),
         (status = 409, description = "The action does not apply to the job's state or stage"),
     ),
@@ -408,6 +457,25 @@ async fn control(
 ) -> Result<Json<Value>, ApiError> {
     let j = job_of(&s, id).await?;
     let conflict = |msg: String| ApiError(StatusCode::CONFLICT, msg);
+    // Manual pause/cancel reason names the person; no actor -> "operator".
+    let actor = crate::auth::ACTOR
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| "operator".into());
+    // Four-eyes before the state check -> creator gets 403 whatever the state.
+    // NULL created_by (older jobs) -> allowed. No actor -> "api", same fallback as create.
+    if matches!(action.as_str(), "start" | "approve")
+        && four_eyes(&s, &j.task_kind)
+        && let Some(creator) = j.created_by.as_deref()
+        && crate::auth::ACTOR
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| "api".into())
+            == creator
+    {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            format!("four-eyes is on: {creator} created this job; another person must {action} it"),
+        ));
+    }
     let changed = match action.as_str() {
         "start" => {
             let target: DeviceFilter = serde_json::from_value(j.target.clone()).unwrap_or_default();
@@ -415,7 +483,13 @@ async fn control(
         }
         "pause" => {
             s.store
-                .transition_job(id, &["running"], "paused", Some("paused by operator"), None)
+                .transition_job(
+                    id,
+                    &["running"],
+                    "paused",
+                    Some(&format!("paused by {actor}")),
+                    None,
+                )
                 .await?
         }
         "resume" => {
@@ -442,7 +516,7 @@ async fn control(
                     id,
                     &["draft", "running", "paused"],
                     "cancelled",
-                    Some("cancelled by operator"),
+                    Some(&format!("cancelled by {actor}")),
                     None,
                 )
                 .await?;

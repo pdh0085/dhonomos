@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use self::attempts::Attempts;
 use crate::client::{ClientInfo, info_of};
+use crate::privacy::Mask;
 use crate::{ApiError, AppState, audit, not_found, ts};
 
 /// Session cookie name. With `--secure-cookies` -> [`SESSION_COOKIE_HOST`].
@@ -157,6 +158,8 @@ tokio::task_local! {
     pub(crate) static ACTOR: String;
     /// Device scope of the current caller (`None` = every device).
     static SCOPE: Option<Arc<DeviceScope>>;
+    /// Viewer masking of the current caller (ADR-117; `None` = show all).
+    static MASK: Option<Arc<Mask>>;
 }
 
 /// Device scope of the current caller (`None` = every device).
@@ -168,6 +171,12 @@ pub(crate) fn caller_scope() -> Result<Option<Arc<DeviceScope>>, ApiError> {
             "no caller scope for this request".into(),
         )
     })
+}
+
+/// Viewer masking of the current caller (ADR-117).
+/// Outside a request -> `None` (show all): only internal callers + tests get there.
+pub(crate) fn caller_mask() -> Option<Arc<Mask>> {
+    MASK.try_with(Clone::clone).ok().flatten()
 }
 
 fn scoped_refusal() -> ApiError {
@@ -546,8 +555,20 @@ pub(crate) async fn authenticate(
     }
     let name = principal.name.clone();
     let scope = principal.scope.clone();
+    // Options read once per request -> live changes apply from the next request.
+    let mask = if principal.role == Role::Viewer {
+        Mask::new(
+            *s.config.viewer_mask_addresses.get(),
+            s.config.viewer_masked_attributes.get(),
+        )
+        .map(Arc::new)
+    } else {
+        None
+    };
     req.extensions_mut().insert(principal);
-    Ok(ACTOR.scope(name, SCOPE.scope(scope, next.run(req))).await)
+    Ok(ACTOR
+        .scope(name, SCOPE.scope(scope, MASK.scope(mask, next.run(req))))
+        .await)
 }
 
 /// Calls left to a session that must enroll in two-factor auth (logout needs no session):

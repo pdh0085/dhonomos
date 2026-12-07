@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { api, ago, type DeviceMetric, type SeriesPoint } from '$lib/api';
+	import { api, type DeviceMetric, type SeriesPoint } from '$lib/api';
 	import MetricChart from '$lib/components/MetricChart.svelte';
 	import { m } from '$lib/messages';
+	import { formatTimeFull } from '$lib/time';
 
 	let { deviceId }: { deviceId: string } = $props();
 	let metrics = $state<DeviceMetric[]>([]);
@@ -55,7 +56,7 @@
 							onclick={() => (selected = mt.path)}
 						>
 							<td class="px-3 py-1.5 font-mono text-xs break-all">{mt.path}</td>
-							<td class="px-3 py-1.5 text-right tabular-nums" title={ago(mt.last_ts)}
+							<td class="px-3 py-1.5 text-right tabular-nums" title={formatTimeFull(mt.last_ts)}
 								>{mt.last_value}</td
 							>
 						</tr>

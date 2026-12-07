@@ -58,10 +58,16 @@ pub struct Window {
     pub start: String,
     /// `HH:MM`, exclusive. Before `start` -> window spans midnight.
     pub end: String,
-    /// Local time offset from UTC.
+    /// Fixed local offset from UTC. Ignored when `time_zone` is set.
     #[serde(default)]
     pub utc_offset_minutes: i32,
+    /// IANA zone (`Europe/Berlin`) -> local time follows DST (ADR-116).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<String>,
 }
+
+/// Longest zone name accepted. Real IANA names stay near 30.
+const MAX_ZONE_NAME: usize = 64;
 
 fn minutes(hhmm: &str) -> Option<i32> {
     let (h, m) = hhmm.split_once(':')?;
@@ -69,13 +75,44 @@ fn minutes(hhmm: &str) -> Option<i32> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some(h * 60 + m)
 }
 
+/// Zone from the bundled tzdb only; never the host's zoneinfo (scratch image has none).
+/// `Etc/Unknown` resolves in jiff -> refused here.
+fn zone(name: &str) -> Option<jiff::tz::TimeZone> {
+    static DB: std::sync::OnceLock<jiff::tz::TimeZoneDatabase> = std::sync::OnceLock::new();
+    if name.is_empty() || name.len() > MAX_ZONE_NAME {
+        return None;
+    }
+    let tz = DB
+        .get_or_init(jiff::tz::TimeZoneDatabase::bundled)
+        .get(name)
+        .ok()?;
+    (!tz.is_unknown()).then_some(tz)
+}
+
 impl Window {
+    /// Unknown zone (stored before a tzdb change) -> false, no dispatch.
     pub fn contains(&self, now: OffsetDateTime) -> bool {
         let (Some(start), Some(end)) = (minutes(&self.start), minutes(&self.end)) else {
             return false;
         };
-        let local = now + time::Duration::minutes(i64::from(self.utc_offset_minutes));
-        let t = i32::from(local.hour()) * 60 + i32::from(local.minute());
+        let (hour, minute) = match &self.time_zone {
+            Some(name) => {
+                let Some(tz) = zone(name) else {
+                    return false;
+                };
+                // Minute precision is enough -> whole seconds.
+                let Ok(ts) = jiff::Timestamp::from_second(now.unix_timestamp()) else {
+                    return false;
+                };
+                let local = ts.to_zoned(tz);
+                (i32::from(local.hour()), i32::from(local.minute()))
+            }
+            None => {
+                let local = now + time::Duration::minutes(i64::from(self.utc_offset_minutes));
+                (i32::from(local.hour()), i32::from(local.minute()))
+            }
+        };
+        let t = hour * 60 + minute;
         if start <= end {
             (start..end).contains(&t)
         } else {
@@ -147,10 +184,26 @@ impl Policy {
                 return Err(format!("{name} must be a percentage"));
             }
         }
-        if let Some(w) = &self.window
-            && (minutes(&w.start).is_none() || minutes(&w.end).is_none())
-        {
-            return Err("window start and end must be HH:MM".into());
+        if let Some(w) = &self.window {
+            let (Some(start), Some(end)) = (minutes(&w.start), minutes(&w.end)) else {
+                return Err("window start and end must be HH:MM".into());
+            };
+            // Equal -> empty range in `contains` -> job never dispatches.
+            if start == end {
+                return Err("window start and end must differ".into());
+            }
+            if let Some(name) = &w.time_zone
+                && zone(name).is_none()
+            {
+                // Name echoed back only when short (bounded input).
+                return Err(if name.is_empty() {
+                    "unknown time zone (empty name)".into()
+                } else if name.len() > MAX_ZONE_NAME {
+                    "unknown time zone (name too long)".into()
+                } else {
+                    format!("unknown time zone {name}")
+                });
+            }
         }
         if self.task.max_attempts < 1 {
             return Err("task.max_attempts must be at least 1".into());
@@ -491,6 +544,7 @@ mod tests {
                 start: "25:00".into(),
                 end: "01:00".into(),
                 utc_offset_minutes: 0,
+                time_zone: None,
             }),
             ..Policy::default()
         };
@@ -510,6 +564,7 @@ mod tests {
             start: "23:00".into(),
             end: "05:00".into(),
             utc_offset_minutes: 0,
+            time_zone: None,
         };
         assert!(night.contains(at(23, 30)) && night.contains(at(2, 0)));
         assert!(!night.contains(at(5, 0)) && !night.contains(at(12, 0)));
@@ -518,7 +573,97 @@ mod tests {
             start: "01:00".into(),
             end: "05:00".into(),
             utc_offset_minutes: 540,
+            time_zone: None,
         };
         assert!(kst.contains(at(17, 0)) && !kst.contains(at(1, 0)));
+    }
+
+    fn utc(month: time::Month, day: u8, h: u8, m: u8) -> OffsetDateTime {
+        time::Date::from_calendar_date(2026, month, day)
+            .unwrap()
+            .with_hms(h, m, 0)
+            .unwrap()
+            .assume_utc()
+    }
+
+    fn zoned(start: &str, end: &str, offset: i32, tz: Option<&str>) -> Window {
+        Window {
+            start: start.into(),
+            end: end.into(),
+            utc_offset_minutes: offset,
+            time_zone: tz.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn window_follows_dst_in_berlin() {
+        use time::Month::{January, July};
+        // Offset must be ignored once a zone is set.
+        let w = zoned("01:00", "05:00", 540, Some("Europe/Berlin"));
+        // CET (+1): 00:30 UTC = 01:30 local.
+        assert!(w.contains(utc(January, 15, 0, 30)));
+        // 23:30 UTC = 00:30 CET -> out (would be in under CEST).
+        assert!(!w.contains(utc(January, 14, 23, 30)));
+        // CEST (+2): 23:30 UTC the day before = 01:30 local.
+        assert!(w.contains(utc(July, 14, 23, 30)));
+        // 03:30 UTC = 05:30 CEST -> out (would be in under CET).
+        assert!(!w.contains(utc(July, 15, 3, 30)));
+    }
+
+    #[test]
+    fn window_zone_seoul_matches_offset() {
+        let zone = zoned("01:00", "05:00", 0, Some("Asia/Seoul"));
+        let fixed = zoned("01:00", "05:00", 540, None);
+        for step in 0..96u8 {
+            let now = utc(time::Month::March, 10, step / 4, (step % 4) * 15);
+            assert_eq!(zone.contains(now), fixed.contains(now), "at {now}");
+        }
+        assert!(zone.contains(utc(time::Month::March, 10, 17, 0)));
+    }
+
+    #[test]
+    fn window_unknown_zone_refused() {
+        let policy = |tz: &str| Policy {
+            window: Some(zoned("01:00", "05:00", 0, Some(tz))),
+            ..Policy::default()
+        };
+        assert_eq!(
+            policy("Mars/Olympus").validate(),
+            Err("unknown time zone Mars/Olympus".into())
+        );
+        assert!(policy("").validate().is_err());
+        assert!(policy("Etc/Unknown").validate().is_err());
+        assert!(policy(&"A".repeat(MAX_ZONE_NAME + 1)).validate().is_err());
+        assert!(policy("Europe/Berlin").validate().is_ok());
+        let same = Policy {
+            window: Some(zoned("03:00", "03:00", 0, None)),
+            ..Policy::default()
+        };
+        assert_eq!(
+            same.validate(),
+            Err("window start and end must differ".into())
+        );
+        // Stored policy with a bad zone -> never dispatches.
+        let bad = zoned("00:00", "23:59", 0, Some("Mars/Olympus"));
+        assert!(!bad.contains(utc(time::Month::March, 10, 12, 0)));
+    }
+
+    #[test]
+    fn window_without_zone_keeps_offset() {
+        let w: Window = serde_json::from_value(serde_json::json!({
+            "start": "01:00", "end": "05:00", "utc_offset_minutes": 540
+        }))
+        .unwrap();
+        assert_eq!(w.time_zone, None);
+        assert!(w.contains(utc(time::Month::July, 14, 17, 0)));
+        assert!(!w.contains(utc(time::Month::July, 15, 1, 0)));
+        // Absent zone stays absent on the wire.
+        let back = serde_json::to_value(&w).unwrap();
+        assert!(back.get("time_zone").is_none());
+        let w: Window = serde_json::from_value(serde_json::json!({
+            "start": "01:00", "end": "05:00", "time_zone": "Asia/Seoul"
+        }))
+        .unwrap();
+        assert_eq!(w.time_zone.as_deref(), Some("Asia/Seoul"));
     }
 }

@@ -26,7 +26,7 @@ pub mod wifi;
 mod wireguard;
 pub mod xmpp;
 
-pub use broker::{BrokerAccess, BrokerError, IssuedCredentials};
+pub use broker::{BrokerAccess, BrokerError, IssuedCredentials, TopicAction, Verdict};
 pub use cwmp::{
     CpeCredentials, CwmpBackend, CwmpLimits, DEFAULT_MAX_PARAMS_PER_DEVICE,
     DEFAULT_MAX_PARAMS_PER_MESSAGE, DEFAULT_WG_REWAKE_DELAY, Onboarding, OnboardingMode,

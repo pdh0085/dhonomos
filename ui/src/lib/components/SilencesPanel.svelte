@@ -2,12 +2,16 @@
 	import { api, type AlarmRule, type DeviceFilter, type Silence } from '$lib/api';
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import { m } from '$lib/messages';
+	import { can } from '$lib/roles';
+	import { formatTime, formatTimeFull } from '$lib/time';
 
 	let silences = $state<Silence[] | null>(null);
 	let rules = $state<AlarmRule[]>([]);
 	let error = $state<unknown>(null);
 	let adding = $state(false);
 	let busy = $state(false);
+	// Add/End write -> operator. The list stays for every role.
+	const op = $derived(can('operator'));
 
 	let rule = $state('');
 	let productClass = $state('');
@@ -48,17 +52,20 @@
 	}
 
 	function when(iso: string): string {
-		return new Date(iso).toLocaleString();
+		return formatTime(iso);
 	}
 
 	async function create(e: SubmitEvent) {
 		e.preventDefault();
+		const devices: DeviceFilter = {};
+		if (productClass.trim()) devices.product_class = productClass.trim();
+		if (tag.trim()) devices.tags = [tag.trim()];
+		if (deviceId.trim()) devices.device_ids = [deviceId.trim()];
+		// No rule + no filter = every alarm muted -> ask first.
+		if (!rule && Object.keys(devices).length === 0 && !confirm(m.silences.confirmAll(duration)))
+			return;
 		busy = true;
 		try {
-			const devices: DeviceFilter = {};
-			if (productClass.trim()) devices.product_class = productClass.trim();
-			if (tag.trim()) devices.tags = [tag.trim()];
-			if (deviceId.trim()) devices.device_ids = [deviceId.trim()];
 			await api.createSilence({
 				rule: rule || undefined,
 				devices,
@@ -91,7 +98,7 @@
 			<h2 class="text-lg font-semibold">{m.silences.title}</h2>
 			<p class="text-sm text-slate-600">{m.silences.intro}</p>
 		</div>
-		{#if !adding}
+		{#if op && !adding}
 			<button
 				onclick={() => (adding = true)}
 				class="self-start rounded bg-teal-700 px-3 py-2.5 text-sm whitespace-nowrap text-white hover:bg-teal-800 md:self-auto md:py-1.5"
@@ -100,7 +107,7 @@
 		{/if}
 	</div>
 
-	{#if adding}
+	{#if op && adding}
 		<form
 			onsubmit={create}
 			class="mt-3 grid gap-3 rounded-md border border-slate-200 bg-white p-4 text-sm sm:grid-cols-3"
@@ -178,20 +185,23 @@
 							<span class="text-slate-500">· {filterText(s.devices)}</span>
 							{#if s.state === 'pending'}<span
 									class="ml-1 rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-600"
-									>{m.silences.from(when(s.starts_at))}</span
+									title={formatTimeFull(s.starts_at)}>{m.silences.from(when(s.starts_at))}</span
 								>{/if}
 						</div>
 						<div class="text-xs text-slate-500">
-							{m.silences.until(when(s.ends_at))}{#if s.created_by}
+							<span title={formatTimeFull(s.ends_at)}>{m.silences.until(when(s.ends_at))}</span
+							>{#if s.created_by}
 								· {m.silences.by(s.created_by)}{/if}{#if s.comment}
 								· {s.comment}{/if}
 						</div>
 					</div>
-					<button
-						onclick={() => end(s.id)}
-						class="shrink-0 py-2 text-xs text-teal-800 hover:underline md:py-0"
-						>{m.silences.end}</button
-					>
+					{#if op}
+						<button
+							onclick={() => end(s.id)}
+							class="shrink-0 py-2 text-xs text-teal-800 hover:underline md:py-0"
+							>{m.silences.end}</button
+						>
+					{/if}
 				</li>
 			{/each}
 		</ul>

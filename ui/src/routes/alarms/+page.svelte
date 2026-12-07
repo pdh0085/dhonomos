@@ -4,6 +4,8 @@
 	import AlarmRulesPanel from '$lib/components/AlarmRulesPanel.svelte';
 	import SilencesPanel from '$lib/components/SilencesPanel.svelte';
 	import { m } from '$lib/messages';
+	import { can } from '$lib/roles';
+	import { formatTime, formatTimeFull } from '$lib/time';
 
 	let show = $state('active');
 	let alarms = $state<Alarm[] | null>(null);
@@ -97,8 +99,10 @@
 						>
 						<td class="px-3 py-2" data-label={m.alarms.rule}>{a.rule}</td>
 						<td class="px-3 py-2" data-label={m.alarms.message}>{a.message}</td>
-						<td class="px-3 py-2 text-slate-500" data-label={m.alarms.raised} title={a.raised_at}
-							>{ago(a.raised_at)}</td
+						<td
+							class="px-3 py-2 text-slate-500"
+							data-label={m.alarms.raised}
+							title={formatTimeFull(a.raised_at)}>{formatTime(a.raised_at)} ({ago(a.raised_at)})</td
 						>
 						<td class="px-3 py-2" data-label={m.alarms.state}
 							><div class="min-w-0">
@@ -111,7 +115,7 @@
 							</div></td
 						>
 						<td class="px-3 py-2 text-right">
-							{#if a.state === 'active' && !a.acked_at}
+							{#if a.state === 'active' && !a.acked_at && can('operator')}
 								<button
 									onclick={() => ack(a.id)}
 									class="py-2 text-sm text-teal-800 hover:underline md:py-0 md:text-xs"

@@ -118,6 +118,7 @@ pub(crate) static REGISTRY: &[Entry] = &[
     e("totp_issuer", "identity", Bootstrap),
     e("usp_mqtt_host", "external_broker", Bootstrap),
     e("usp_mqtt_port", "external_broker", Bootstrap),
+    e("usp_mqtt_version", "external_broker", Bootstrap),
     e("usp_mqtt_tls", "external_broker", Bootstrap),
     e("usp_mqtt_ca", "external_broker", Bootstrap),
     e("usp_mqtt_client_cert", "external_broker", Bootstrap),
@@ -129,6 +130,9 @@ pub(crate) static REGISTRY: &[Entry] = &[
     e("secure_cookies", "security_base", Bootstrap),
     e("trusted_proxies", "security_base", Bootstrap),
     e("api_allow_open", "security_base", Bootstrap),
+    e("job_four_eyes", "security_base", Security),
+    e("viewer_mask_addresses", "security_base", Runtime),
+    e("viewer_masked_attributes", "security_base", Runtime),
     e("cpe_auth", "security_base", Bootstrap),
     e("cpe_username", "security_base", Bootstrap),
     e("oidc_issuer", "security_base", Bootstrap),
@@ -146,6 +150,7 @@ pub(crate) static REGISTRY: &[Entry] = &[
     e("alarms_retention_days", "retention", Runtime),
     e("metrics_retention_days", "retention", Runtime),
     e("metrics_raw_days", "retention", Runtime),
+    e("audit_login_retention_days", "retention", Runtime),
     e("webhook_url", "notifications", Runtime),
     e("smtp_host", "notifications", Runtime),
     e("smtp_port", "notifications", Runtime),
@@ -169,6 +174,7 @@ pub(crate) static REGISTRY: &[Entry] = &[
     e("cpe_max_params_per_message", "cpe_policy", Runtime),
     e("cpe_max_params_per_device", "cpe_policy", Runtime),
     e("session_timeout", "cpe_policy", Runtime),
+    e("device_overdue_minutes", "cpe_policy", Runtime),
     e("onboarding", "cpe_policy", Security),
     e("allowed_oui", "cpe_policy", Security),
     e("acs_auth_per_device", "cpe_policy", Security),
@@ -203,6 +209,7 @@ pub(crate) static REGISTRY: &[Entry] = &[
     e("usp_mqtt_broker_password", "secrets", Secret),
     e("usp_mqtt_password", "secrets", Secret),
     e("usp_dynsec_password", "secrets", Secret),
+    e("usp_emqx_auth_secret", "secrets", Secret),
     e("webhook_secret", "secrets", Secret),
     e("audit_webhook_secret", "secrets", Secret),
     e("smtp_password", "secrets", Secret),
@@ -410,6 +417,7 @@ fn runtime_of(cli: &crate::Cli) -> RuntimeSettings {
         alarms_retention_days: cli.alarms_retention_days,
         metrics_retention_days: cli.metrics_retention_days,
         metrics_raw_days: cli.metrics_raw_days,
+        audit_login_retention_days: cli.audit_login_retention_days,
         webhook_url: cli.webhook_url.clone(),
         smtp_host: cli.smtp_host.clone(),
         smtp_port: cli.smtp_port,
@@ -425,10 +433,13 @@ fn runtime_of(cli: &crate::Cli) -> RuntimeSettings {
         session_hours: cli.session_hours,
         session_idle_minutes: cli.session_idle_minutes,
         api_rate_limit: cli.api_rate_limit,
+        viewer_mask_addresses: cli.viewer_mask_addresses,
+        viewer_masked_attributes: cli.viewer_masked_attributes.clone(),
         cpe_session_limit: cli.cpe_session_limit,
         cpe_max_params_per_message: cli.cpe_max_params_per_message,
         cpe_max_params_per_device: cli.cpe_max_params_per_device,
         session_timeout: cli.session_timeout,
+        device_overdue_minutes: cli.device_overdue_minutes,
         files_max_bytes: cli.files_max_bytes,
         files_total_mbps: cli.files_total_mbps,
         files_download_mbps: cli.files_download_mbps,
@@ -574,6 +585,7 @@ mod tests {
         ("--oidc-client-secret", "oidc-secret-16"),
         ("--admin-password", "admin-password-17"),
         ("--api-token", "api-token-18"),
+        ("--usp-emqx-auth-secret", "emqx-secret-19"),
     ];
 
     /// View of `argv` (after program name).
@@ -804,6 +816,8 @@ mod tests {
         assert!(!err.contains('\n') && !err.contains('\u{1b}'), "{err:?}");
         let err = eff(&[], &[("xmpp_idle_timeout", json!("0"))]).unwrap_err();
         assert!(err.contains("--xmpp-idle-timeout"), "{err}");
+        let err = eff(&[], &[("device_overdue_minutes", json!("0"))]).unwrap_err();
+        assert!(err.contains("--device-overdue-minutes"), "{err}");
         let err = eff(&[], &[("smtp_security", json!("ssl"))]).unwrap_err();
         assert!(err.contains("'ssl'"), "{err}");
         let err = eff(&[], &[("wg_address_pool", json!("10.77.0.1/16"))]).unwrap_err();
@@ -987,7 +1001,7 @@ mod tests {
             .filter(|i| i.category == Runtime)
             .map(|i| i.key.as_str())
             .collect();
-        assert_eq!(editable.len(), 31, "{editable:?}");
+        assert_eq!(editable.len(), 35, "{editable:?}");
     }
 
     /// Writer into a shared buffer, for log lines.

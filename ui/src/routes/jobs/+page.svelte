@@ -3,6 +3,8 @@
 	import ErrorBox from '$lib/components/ErrorBox.svelte';
 	import JobProgress from '$lib/components/JobProgress.svelte';
 	import { m } from '$lib/messages';
+	import { can } from '$lib/roles';
+	import { formatTimeFull } from '$lib/time';
 	import { stateColor } from './state';
 
 	let jobs = $state<Job[] | null>(null);
@@ -29,11 +31,13 @@
 		<h1 class="text-xl font-semibold">{m.jobs.title}</h1>
 		<p class="text-sm text-slate-600">{m.jobs.intro}</p>
 	</div>
-	<a
-		href="/jobs/new"
-		class="self-start rounded bg-teal-700 px-4 py-2.5 text-sm whitespace-nowrap text-white hover:bg-teal-800 md:self-auto md:py-2"
-		>{m.jobs.create}</a
-	>
+	{#if can('operator')}
+		<a
+			href="/jobs/new"
+			class="self-start rounded bg-teal-700 px-4 py-2.5 text-sm whitespace-nowrap text-white hover:bg-teal-800 md:self-auto md:py-2"
+			>{m.jobs.create}</a
+		>
+	{/if}
 </div>
 
 {#if error}
@@ -82,8 +86,10 @@
 								</div>
 							</div>
 						</td>
-						<td class="px-3 py-2 text-slate-500" data-label={m.jobs.created} title={j.created_at}
-							>{ago(j.created_at)}</td
+						<td
+							class="px-3 py-2 text-slate-500"
+							data-label={m.jobs.created}
+							title={formatTimeFull(j.created_at)}>{ago(j.created_at)}</td
 						>
 					</tr>
 				{/each}

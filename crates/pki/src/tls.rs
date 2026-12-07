@@ -240,6 +240,23 @@ impl CertResolver {
         names_host(&self.current(), host)
     }
 
+    /// PEM of the leaf (1st cert of the chain now presented), 64-column base64.
+    /// E.g. AddMyCertificate (design 18 sec. 3 item 2). `None` -> empty chain.
+    pub fn leaf_pem(&self) -> Option<String> {
+        use base64::Engine as _;
+        let current = self.current();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(current.cert.first()?);
+        let mut pem = String::with_capacity(b64.len() + b64.len() / 64 + 64);
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        // base64 output = ASCII -> byte chunks are valid UTF-8.
+        for line in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).ok()?);
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+        Some(pem)
+    }
+
     /// Replace the cert for new connections with PEM chain + key (e.g. freshly issued).
     /// Open connections untouched. PEM parse error or key mismatch -> no change.
     pub fn replace_pem(&self, cert_pem: &str, key_pem: &str) -> Result<(), TlsLoadError> {
@@ -551,6 +568,37 @@ mod tests {
         assert_eq!(handshake().await, a.der);
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         until(async || handshake().await == b.der).await;
+    }
+
+    #[test]
+    fn leaf_pem_round_trips_to_the_same_der() {
+        let p = pair("localhost");
+        let pem = CertResolver::from_pem(&p.cert_pem, &p.key_pem)
+            .unwrap()
+            .leaf_pem()
+            .unwrap();
+        assert!(pem.starts_with("-----BEGIN CERTIFICATE-----\n"), "{pem}");
+        assert!(pem.ends_with("-----END CERTIFICATE-----\n"), "{pem}");
+        assert!(pem.lines().all(|l| l.len() <= 64), "{pem}");
+        assert_eq!(
+            CertificateDer::from_pem_slice(pem.as_bytes()).unwrap(),
+            p.der
+        );
+    }
+
+    #[test]
+    fn leaf_pem_is_the_leaf_of_a_chain_and_follows_replace_pem() {
+        let ca = TestCa::new();
+        let (chain, key) = ca.issue(30).unwrap();
+        let resolver = CertResolver::from_pem(&chain, &key).unwrap();
+        let pem = resolver.leaf_pem().unwrap();
+        // Leaf only, not the CA behind it.
+        assert_eq!(pem.matches("BEGIN CERTIFICATE").count(), 1);
+        assert_eq!(leaf(&pem), leaf(&chain));
+        let (chain2, key2) = ca.issue(30).unwrap();
+        resolver.replace_pem(&chain2, &key2).unwrap();
+        assert_eq!(leaf(&resolver.leaf_pem().unwrap()), leaf(&chain2));
+        assert_ne!(leaf(&chain2), leaf(&chain));
     }
 
     #[test]
