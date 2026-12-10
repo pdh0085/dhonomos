@@ -12,7 +12,8 @@ use dhonomos_cwmp_codec::{
     Inform, Reboot, RebootResponse, Rpc,
 };
 use dhonomos_cwmp_server::{
-    AcsServer, AuthMode, Backend, Config, DigestInput, InformContext, bind, digest_response,
+    AcsServer, AuthMode, Backend, Config, DigestInput, InformContext, WireDirection, bind,
+    digest_response,
 };
 use dhonomos_cwmp_session::Completed;
 use http_body_util::{BodyExt as _, Full};
@@ -27,6 +28,8 @@ struct State {
     completed: Vec<Completed>,
     ended: Vec<(String, Option<u32>, bool)>,
     next_task: u32,
+    wire: Vec<(WireDirection, Vec<u8>)>,
+    rejected: Vec<(u16, Option<String>)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -70,6 +73,18 @@ impl Backend for Mock {
             .unwrap()
             .ended
             .push((device.clone(), task, aborted));
+    }
+
+    fn wire(&self, direction: WireDirection, _: SocketAddr, body: &[u8]) {
+        self.0.lock().unwrap().wire.push((direction, body.to_vec()));
+    }
+
+    fn rejected(&self, _: SocketAddr, status: u16, username: Option<&str>) {
+        self.0
+            .lock()
+            .unwrap()
+            .rejected
+            .push((status, username.map(str::to_owned)));
     }
 }
 
@@ -451,6 +466,38 @@ async fn compressed_requests_are_decoded() {
         assert_eq!(r.status, StatusCode::OK, "{header}");
     }
     assert_eq!(mock.0.lock().unwrap().informs, ["GZ1", "GZ2", "GZ2"]);
+}
+
+#[tokio::test]
+async fn wire_tap_sees_raw_bodies() {
+    let mock = Mock::default();
+    let (addr, _) = start(open_config(), mock.clone(), "127.0.0.1:0").await;
+    let mut c = Client::connect(addr).await;
+    let plain = inform("TAP1").encode().into_bytes();
+    let r = c
+        .post_encoded(compress("gzip", &plain), None, Some("gzip"))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    {
+        let s = mock.0.lock().unwrap();
+        assert_eq!(s.wire.len(), 2);
+        // Inbound = decompressed bytes, not the gzip stream.
+        assert_eq!(s.wire[0], (WireDirection::FromCpe, plain));
+        assert_eq!(s.wire[1].0, WireDirection::ToCpe);
+        assert!(String::from_utf8_lossy(&s.wire[1].1).contains("InformResponse"));
+    }
+
+    // Empty queue -> empty POST ends the session with 204.
+    let r = c.post_raw(Vec::new(), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let s = mock.0.lock().unwrap();
+    assert_eq!(
+        s.wire[2..],
+        [
+            (WireDirection::FromCpe, Vec::new()),
+            (WireDirection::ToCpe, Vec::new())
+        ]
+    );
 }
 
 #[tokio::test]
@@ -1588,4 +1635,44 @@ async fn invalid_stun_is_logged_but_binding_requests_are_not() {
         lines[0]
     );
     assert!(lines[0].contains("reason=invalid"), "{}", lines[0]);
+}
+
+#[tokio::test]
+async fn rejected_hook_reports_refusals() {
+    // Digest: challenge without credentials, then an unknown username.
+    let mock = Mock::default();
+    let (addr, _) = start(Config::default(), mock.clone(), "127.0.0.1:0").await;
+    let mut c = Client::connect(addr).await;
+    let body = inform("REJ1").encode().into_bytes();
+    let r = c.post_raw(body.clone(), None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let unknown = r#"Digest username="cpe2", realm="dhonomos", nonce="00", uri="/", qop=auth, nc=00000001, cnonce="c0ffee", response="00""#;
+    let r = c.post_raw(body, Some(unknown.to_owned())).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    {
+        let s = mock.0.lock().unwrap();
+        assert_eq!(s.rejected, [(401, None), (401, Some("cpe2".to_owned()))]);
+        // Unproven peer -> body never handed out.
+        assert!(s.wire.is_empty());
+    }
+
+    // Auth off: successful session -> nothing; non-Inform outside a session -> 400.
+    let mock = Mock::default();
+    let (addr, _) = start(open_config(), mock.clone(), "127.0.0.1:0").await;
+    let mut c = Client::connect(addr).await;
+    let r = c.post(Some(inform("REJ2"))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = c.post(None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert!(mock.0.lock().unwrap().rejected.is_empty());
+
+    let mut c = Client::connect(addr).await;
+    let stray = Envelope::rpc(
+        CwmpNamespace::V1_0,
+        "s1",
+        GetParameterValuesResponse::default(),
+    );
+    let r = c.post(Some(stray)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(mock.0.lock().unwrap().rejected, [(400, None)]);
 }

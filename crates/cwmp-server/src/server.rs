@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::auth::{AuthMode, Authenticator, RequestInfo, Verdict};
-use crate::backend::{Backend, InformContext};
+use crate::backend::{Backend, InformContext, WireDirection};
 use crate::connlimit::{ConnLimiter, ConnPermit};
 
 const COOKIE: &str = "dhonomos_session";
@@ -512,11 +512,25 @@ impl<B: Backend> AcsServer<B> {
         conn_session: &Mutex<Option<String>>,
     ) -> Response<Full<Bytes>> {
         let start = Instant::now();
+        // HeaderValue clone = refcount only; parsed only on refusal.
+        let authorization = req.headers().get(header::AUTHORIZATION).cloned();
         let resp = self.handle_inner(req, remote, conn_session).await;
         metrics::histogram!("dhonomos_cwmp_request_duration_seconds")
             .record(start.elapsed().as_secs_f64());
         metrics::counter!("dhonomos_cwmp_http_responses_total", "status" => resp.status().as_u16().to_string())
             .increment(1);
+        let status = resp.status().as_u16();
+        if status >= 400 {
+            // Username only, presented + unverified -> never the password or header text.
+            let username = self
+                .shared
+                .auth
+                .parse(authorization.as_ref().and_then(|v| v.to_str().ok()))
+                .map(|p| dhonomos_common::refusal::clip(p.username()));
+            self.shared
+                .backend
+                .rejected(remote, status, username.as_deref());
+        }
         resp
     }
 
@@ -623,6 +637,10 @@ impl<B: Backend> AcsServer<B> {
                 return response(status, "");
             }
         };
+        // Tap before decode -> undecodable bodies are shown too. Only proven peers get here.
+        self.shared
+            .backend
+            .wire(WireDirection::FromCpe, remote, &body);
         let envelope = match Envelope::decode(&body) {
             Ok(e) => e,
             Err(e) => {
@@ -715,6 +733,9 @@ impl<B: Backend> AcsServer<B> {
 
         let mut resp = match reply.to_body() {
             Some(xml) => {
+                self.shared
+                    .backend
+                    .wire(WireDirection::ToCpe, remote, xml.as_bytes());
                 let mut r = response(StatusCode::OK, xml);
                 r.headers_mut().insert(
                     header::CONTENT_TYPE,
@@ -722,7 +743,10 @@ impl<B: Backend> AcsServer<B> {
                 );
                 r
             }
-            None => response(StatusCode::NO_CONTENT, ""),
+            None => {
+                self.shared.backend.wire(WireDirection::ToCpe, remote, &[]);
+                response(StatusCode::NO_CONTENT, "")
+            }
         };
         if is_inform
             && let Ok(v) = HeaderValue::from_str(&format!("{COOKIE}={id}; Path=/; HttpOnly"))

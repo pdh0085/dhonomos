@@ -15,7 +15,7 @@ pub mod udpcr;
 
 pub use addrpolicy::{AddressPolicy, Cidr};
 pub use auth::{AuthMode, DigestInput, digest_response};
-pub use backend::{Backend, InformContext, PasswordCandidate};
+pub use backend::{Backend, InformContext, PasswordCandidate, WireDirection};
 pub use connreq::{ConnReqCredentials, ConnReqError, connection_request};
 pub use server::{AcsServer, Config, bind};
 pub use tls::{TlsError, acceptor, acceptor_from_pem, acceptor_with_resolver};

@@ -28,6 +28,15 @@ pub struct PasswordCandidate {
     pub tag: u32,
 }
 
+/// Direction of a SOAP body seen by [`Backend::wire`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireDirection {
+    /// CPE -> ACS (HTTP request body).
+    FromCpe,
+    /// ACS -> CPE (HTTP response body).
+    ToCpe,
+}
+
 /// Business logic behind the ACS. All methods called from request handlers.
 /// Error that should make the CPE retry -> return fault 8005.
 pub trait Backend: Send + Sync + 'static {
@@ -86,4 +95,25 @@ pub trait Backend: Send + Sync + 'static {
         task: Option<Self::Task>,
         aborted: bool,
     ) -> impl Future<Output = ()> + Send;
+
+    /// Wire tap: raw SOAP body exchanged with a CPE. Default: no-op.
+    /// Called on the request path -> must not block or await (e.g. hand off to a channel).
+    /// - [`WireDirection::FromCpe`]: body after Content-Encoding is undone. Only for
+    ///   authenticated or in-session requests; also when the XML does not decode.
+    /// - [`WireDirection::ToCpe`]: SOAP envelope sent with HTTP 200; empty slice for the
+    ///   204 that ends a session. Error responses (401, 400, 403, 413, 415, 503) -> no call.
+    ///
+    /// Warning: bodies can carry credentials (SPV of passwords) -> do not log them as is.
+    fn wire(&self, direction: WireDirection, remote: SocketAddr, body: &[u8]) {
+        let _ = (direction, remote, body);
+    }
+
+    /// Refusal tap: HTTP status >= 400 sent to a CPE. Default: no-op.
+    /// Called on the request path -> must not block or await. One call per refused response.
+    /// Normal first Digest challenge of every session lands here too (401, username `None`)
+    /// -> app decides what to show.
+    /// `username` = presented in `Authorization`, unverified, clipped. Never the password.
+    fn rejected(&self, remote: SocketAddr, status: u16, username: Option<&str>) {
+        let _ = (remote, status, username);
+    }
 }
